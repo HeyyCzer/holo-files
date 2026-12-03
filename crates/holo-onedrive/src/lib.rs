@@ -192,7 +192,7 @@ impl CloudProvider for OneDriveProvider {
             .await?;
         let resp = self
             .graph
-            .unauthenticated(Method::GET, &location, |rb| match &range {
+            .download(&location, |rb| match &range {
                 Some(r) if r.end > r.start => {
                     rb.header("Range", format!("bytes={}-{}", r.start, r.end - 1))
                 }

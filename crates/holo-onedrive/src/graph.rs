@@ -19,6 +19,9 @@ use crate::dto::GraphErrorBody;
 
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 
+/// Max silence between two reads of a download body.
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct GraphOptions {
     /// Max requests in flight to Graph (and to the download CDN).
@@ -46,6 +49,9 @@ impl Default for GraphOptions {
 pub struct GraphClient {
     http: reqwest::Client,
     no_redirect: reqwest::Client,
+    /// Downloads: no total deadline (a large range takes as long as the CDN needs),
+    /// only a limit on silence between reads.
+    download: reqwest::Client,
     tokens: Arc<TokenManager>,
     limiter: Semaphore,
     throttled: AtomicU64,
@@ -106,9 +112,17 @@ impl GraphClient {
                 .build()
                 .map_err(net)
         };
+        let download = reqwest::Client::builder()
+            .user_agent(concat!("holo-files/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(DOWNLOAD_READ_TIMEOUT)
+            .redirect(redirect::Policy::limited(5))
+            .build()
+            .map_err(net)?;
         Ok(Self {
             http: build(redirect::Policy::limited(5))?,
             no_redirect: build(redirect::Policy::none())?,
+            download,
             tokens,
             limiter: Semaphore::new(opts.concurrency.max(1)),
             throttled: AtomicU64::new(0),
@@ -261,6 +275,17 @@ impl GraphClient {
             customize(c.request(method.clone(), url))
         })
         .await
+    }
+
+    /// GET a pre-authenticated download URL; the body may stream for as long as it
+    /// keeps flowing (no total request timeout).
+    pub async fn download(
+        &self,
+        url: &str,
+        customize: impl Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
+    ) -> ProviderResult<Response> {
+        self.execute(&self.download, false, &|c, _| customize(c.get(url)))
+            .await
     }
 
     /// GET an endpoint that answers with a redirect and return its `Location`.
