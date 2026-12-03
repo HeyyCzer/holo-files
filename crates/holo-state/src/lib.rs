@@ -293,13 +293,49 @@ impl StateStore {
 
     // --------------------------------------------------------------------- ops
 
+    /// Add a pending op, or return the identical one already pending (it may be
+    /// running right now: it is then marked to run once more after it completes).
     pub fn enqueue_op(&self, root_id: &str, kind: &str, payload: &str) -> StateResult<i64> {
         self.with(|c| {
             let now = ms(Utc::now());
+            let existing: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM ops WHERE root_id = ?1 AND kind = ?2 AND payload = ?3
+                       AND state = 'pending' ORDER BY id LIMIT 1",
+                    params![root_id, kind, payload],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                c.execute(
+                    "UPDATE ops SET requeued = 1, updated_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
+                return Ok(id);
+            }
             c.execute(
                 "INSERT INTO ops(root_id, kind, payload, state, attempts, not_before, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 'pending', 0, 0, ?4, ?4)",
                 params![root_id, kind, payload, now],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// Add an op held until the user releases it (never merged with a pending one).
+    pub fn enqueue_held_op(
+        &self,
+        root_id: &str,
+        kind: &str,
+        payload: &str,
+        reason: &str,
+    ) -> StateResult<i64> {
+        self.with(|c| {
+            let now = ms(Utc::now());
+            c.execute(
+                "INSERT INTO ops(root_id, kind, payload, state, attempts, last_error, not_before, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'held', 0, ?4, 0, ?5, ?5)",
+                params![root_id, kind, payload, reason, now],
             )?;
             Ok(c.last_insert_rowid())
         })
@@ -400,13 +436,24 @@ impl StateStore {
     }
 
     pub fn complete_op(&self, id: i64) -> StateResult<()> {
-        self.with(|c| c.execute("DELETE FROM ops WHERE id = ?1", [id]).map(|_| ()))
+        self.with(|c| {
+            if c.execute("DELETE FROM ops WHERE id = ?1 AND requeued = 0", [id])? == 0 {
+                // Enqueued again while running: run it once more, from scratch.
+                c.execute(
+                    "UPDATE ops SET requeued = 0, attempts = 0, last_error = NULL, not_before = 0,
+                       updated_at = ?2 WHERE id = ?1",
+                    params![id, ms(Utc::now())],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn retry_op(&self, id: i64, error: &str, not_before: DateTime<Utc>) -> StateResult<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE ops SET attempts = attempts + 1, last_error = ?2, not_before = ?3, updated_at = ?4 WHERE id = ?1",
+                "UPDATE ops SET attempts = attempts + 1, last_error = ?2, not_before = ?3, updated_at = ?4,
+                   requeued = 0 WHERE id = ?1",
                 params![id, error, ms(not_before), ms(Utc::now())],
             )
             .map(|_| ())

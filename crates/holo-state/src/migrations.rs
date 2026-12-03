@@ -69,6 +69,14 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX activity_by_root ON activity(root_id, id);
     "#,
+    // v3: one pending op per (root, kind, payload). `requeued` marks an op enqueued
+    // again while it ran, so completing it runs it once more instead of deleting it.
+    r#"
+    ALTER TABLE ops ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0;
+    DELETE FROM ops WHERE state = 'pending' AND id NOT IN (
+        SELECT MIN(id) FROM ops WHERE state = 'pending' GROUP BY root_id, kind, payload);
+    CREATE INDEX ops_by_payload ON ops(root_id, kind, payload);
+    "#,
 ];
 
 pub fn apply(conn: &Connection) -> rusqlite::Result<()> {

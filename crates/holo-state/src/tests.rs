@@ -130,6 +130,29 @@ fn op_journal_lifecycle() {
 }
 
 #[test]
+fn identical_pending_ops_are_merged() {
+    let s = store_with_root();
+    let p = r#"{"op":"upload","path":"a.db"}"#;
+    let a = s.enqueue_op("root", "upload", p).unwrap();
+    s.retry_op(a, "busy", Utc::now() + chrono::Duration::hours(1))
+        .unwrap();
+    assert_eq!(s.enqueue_op("root", "upload", p).unwrap(), a);
+    assert_eq!(s.ops(None).unwrap().len(), 1);
+    // Held ops are never merged into, nor merged with, pending ones.
+    let h = s.enqueue_held_op("root", "upload", p, "guard").unwrap();
+    assert_ne!(h, a);
+    assert_eq!(s.op_counts("root").unwrap().held, 1);
+
+    // Enqueued again while running: completing it keeps it, due now.
+    let b = s.enqueue_op("root", "upload", "{}").unwrap();
+    assert_eq!(s.enqueue_op("root", "upload", "{}").unwrap(), b);
+    s.complete_op(b).unwrap();
+    assert_eq!(s.next_op("root").unwrap().unwrap().id, b);
+    s.complete_op(b).unwrap();
+    assert!(s.ops(None).unwrap().iter().all(|o| o.id != b));
+}
+
+#[test]
 fn deleting_root_cascades() {
     let s = store_with_root();
     s.upsert_item(&item("1", "R0", "a", false)).unwrap();

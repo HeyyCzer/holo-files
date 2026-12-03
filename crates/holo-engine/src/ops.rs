@@ -58,11 +58,9 @@ pub fn enqueue(ctx: &RootContext, op: &LocalOp) -> anyhow::Result<i64> {
 
 /// Enqueue but block until the user confirms (`holo ops release`).
 pub fn enqueue_held(ctx: &RootContext, op: &LocalOp, reason: &str) -> anyhow::Result<i64> {
-    let id = ctx
+    Ok(ctx
         .state
-        .enqueue_op(ctx.id(), op.kind(), &serde_json::to_string(op)?)?;
-    ctx.state.set_op_state(id, OpState::Held, Some(reason))?;
-    Ok(id)
+        .enqueue_held_op(ctx.id(), op.kind(), &serde_json::to_string(op)?, reason)?)
 }
 
 /// How long to wait before looking again at a file another process is writing.
