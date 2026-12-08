@@ -1,7 +1,11 @@
 //! Local → remote operation journal. Ops are persisted before execution, re-check the
 //! current local state when they run (so they are idempotent), and survive crashes.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context as _;
 use chrono::Utc;
@@ -585,8 +589,125 @@ async fn move_item(ctx: &Arc<RootContext>, id: &RemoteItemId, to: &RelPath) -> a
     if ctx.is_ignored(to, current.is_dir) {
         return delete(ctx, id, &current.rel_path).await;
     }
+    // Where the item really is now decides what the rename event meant.
+    let (src, dst) = (ctx.local(&current.rel_path), ctx.local(to));
+    let ours = id.as_str().as_bytes().to_vec();
+    let same_file = current.rel_path.key() == to.key();
+    let (still_at_src, at_dst) = blocking(ctx, move |c| {
+        let still_at_src = !same_file
+            && c.tree
+                .state(&src)?
+                .is_some_and(|s| s.identity() == Some(ours.as_slice()));
+        let at_dst = c
+            .tree
+            .state(&dst)?
+            .and_then(|s| s.identity().map(<[u8]>::to_vec));
+        Ok((still_at_src, at_dst))
+    })
+    .await?;
+    if still_at_src {
+        // A copy that kept the placeholder data (ReplaceFile's backup, e.g. ShareX
+        // config backups), not a move: moving would leave two local files claiming one
+        // remote item. The copy becomes a new item.
+        if at_dst.as_deref() == Some(id.as_str().as_bytes()) {
+            let l = ctx.local(to);
+            blocking(ctx, move |c| c.tree.detach(&l)).await?;
+        }
+        tracing::info!(from = %current.rel_path, to = %to, "rename kept its source: uploading as a copy");
+        enqueue(ctx, &LocalOp::Upload { path: to.clone() })?;
+        return Ok(());
+    }
+    if let Some(other) = &at_dst
+        && other.as_slice() != id.as_str().as_bytes()
+    {
+        // Another synced item took the target (e.g. a folder re-created while this
+        // move waited): the move is stale and our item is gone locally.
+        return drop_stale(ctx, &current, to).await;
+    }
+
     let parent = ensure_remote_dir(ctx, &to.parent().unwrap_or_default()).await?;
-    match ctx.provider.move_item(id, &parent, to.name()).await {
+    // Only clear the target when the file there is ours: then whatever the remote has
+    // at that name was overwritten locally.
+    let mut cleared = at_dst.as_deref() != Some(id.as_str().as_bytes());
+    loop {
+        match ctx.provider.move_item(id, &parent, to.name()).await {
+            Err(ProviderError::NameConflict) if !cleared => {
+                cleared = true;
+                // Rename over an existing file (MoveFileEx replace): the overwritten item
+                // only disappears locally, so no delete was ever queued for it.
+                if let Some(occ) = ctx.state.item_by_path(ctx.id(), to)?
+                    && occ.remote_id != *id
+                    && !occ.is_dir
+                {
+                    delete(ctx, &occ.remote_id, to).await?;
+                    continue;
+                }
+                ctx.wake_remote.notify_one();
+                return Err(defer(
+                    "target name exists remotely",
+                    Duration::from_secs(15),
+                ));
+            }
+            r => return finish_move(ctx, &current, to, r).await,
+        }
+    }
+}
+
+/// Delete the remote item of a stale move, unless any of it still lives locally under
+/// the item that replaced it (moved children keep their identities).
+async fn drop_stale(
+    ctx: &Arc<RootContext>,
+    current: &ItemRecord,
+    to: &RelPath,
+) -> anyhow::Result<()> {
+    let ids: Vec<Vec<u8>> = ctx
+        .state
+        .subtree(ctx.id(), &current.rel_path)?
+        .into_iter()
+        .map(|r| r.remote_id.as_str().as_bytes().to_vec())
+        .chain([current.remote_id.as_str().as_bytes().to_vec()])
+        .collect();
+    let dst = ctx.local(to);
+    let referenced = blocking(ctx, move |c| {
+        let mut found = HashSet::new();
+        identities_under(c.tree.as_ref(), &dst, &mut found)?;
+        Ok(ids.iter().any(|i| found.contains(i)))
+    })
+    .await?;
+    if referenced {
+        tracing::warn!(from = %current.rel_path, to = %to, "stale move: target already synced, old copy still referenced; leaving it");
+        return Ok(());
+    }
+    tracing::info!(from = %current.rel_path, to = %to, "stale move: target already synced as another item; removing the old copy");
+    delete(ctx, &current.remote_id, &current.rel_path).await
+}
+
+fn identities_under(
+    tree: &dyn crate::local_tree::LocalTree,
+    p: &std::path::Path,
+    out: &mut HashSet<Vec<u8>>,
+) -> std::io::Result<()> {
+    let Some(st) = tree.state(p)? else {
+        return Ok(());
+    };
+    if let Some(i) = st.identity() {
+        out.insert(i.to_vec());
+    }
+    if st.is_dir {
+        for name in tree.read_dir(p)? {
+            identities_under(tree, &p.join(name), out)?;
+        }
+    }
+    Ok(())
+}
+
+async fn finish_move(
+    ctx: &Arc<RootContext>,
+    current: &ItemRecord,
+    to: &RelPath,
+    result: Result<holo_core::RemoteItem, ProviderError>,
+) -> anyhow::Result<()> {
+    match result {
         Ok(item) => {
             if current.is_dir {
                 ctx.state.rebase_subtree(ctx.id(), &current.rel_path, to)?;

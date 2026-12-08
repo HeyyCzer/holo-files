@@ -439,6 +439,11 @@ impl CloudProvider for FakeProvider {
         name: &str,
     ) -> ProviderResult<RemoteItem> {
         let mut items = self.items.lock().unwrap();
+        if items.values().any(|i| {
+            i.id != *id && i.parent_id.as_ref() == Some(parent) && i.name.eq_ignore_ascii_case(name)
+        }) {
+            return Err(ProviderError::NameConflict);
+        }
         let it = items.get_mut(id).ok_or(ProviderError::NotFound)?;
         it.parent_id = Some(parent.clone());
         it.name = name.into();
@@ -1026,6 +1031,131 @@ async fn local_rename_and_delete_reach_remote() {
     .unwrap();
     assert!(h.provider.get("F").is_none());
     assert!(h.known().is_empty());
+}
+
+async fn run_move(h: &Harness, id: &str, to: &str) {
+    ops::execute(
+        &h.ctx,
+        &LocalOp::Move {
+            id: RemoteItemId::new(id),
+            to: rp(to),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rename_over_existing_file_replaces_it_remotely() {
+    let h = harness();
+    let items = [
+        file("F", "R", "a.txt", b"new", "e"),
+        file("G", "R", "b.txt", b"old", "e"),
+    ];
+    h.apply(&items);
+    for i in items {
+        h.provider.add(i);
+    }
+    // MoveFileEx(REPLACE_EXISTING): b.txt vanishes locally without a delete event.
+    h.tree
+        .rename(&h.ctx.local(&rp("a.txt")), &h.ctx.local(&rp("b.txt")))
+        .unwrap();
+    run_move(&h, "F", "b.txt").await;
+    assert_eq!(h.provider.get("F").unwrap().name, "b.txt");
+    assert!(h.provider.get("G").is_none(), "overwritten item removed");
+    assert_eq!(h.known()[&RemoteItemId::new("F")].rel_path, rp("b.txt"));
+}
+
+#[tokio::test]
+async fn rename_that_kept_its_source_is_uploaded_as_a_copy() {
+    let h = harness();
+    let items = [
+        file("F", "R", "cfg.json", b"v2", "e"),
+        folder("B", "R", "Backup"),
+        file("G", "B", "cfg.json", b"v1", "e"),
+    ];
+    h.apply(&items);
+    for i in items {
+        h.provider.add(i);
+    }
+    // ReplaceFile(tmp, cfg.json, Backup/cfg.json): the backup and the new cfg.json both
+    // carry F's placeholder identity.
+    h.tree.synced_file("Backup/cfg.json", "F", b"v2", false);
+    h.tree.synced_file("cfg.json", "F", b"v3", false);
+    run_move(&h, "F", "Backup/cfg.json").await;
+
+    assert_eq!(h.provider.get("F").unwrap().name, "cfg.json", "F stays put");
+    assert_eq!(h.known()[&RemoteItemId::new("F")].rel_path, rp("cfg.json"));
+    assert!(
+        h.tree
+            .get("Backup/cfg.json")
+            .unwrap()
+            .ph
+            .unwrap()
+            .identity
+            .is_empty()
+    );
+    assert_eq!(
+        h.pending_ops(),
+        [LocalOp::Upload {
+            path: rp("Backup/cfg.json")
+        }]
+    );
+    h.run_ops().await;
+    assert_eq!(
+        h.provider.get("G").unwrap().size,
+        2,
+        "backup replaced by path"
+    );
+    assert!(h.provider.get("F").is_some());
+}
+
+#[tokio::test]
+async fn stale_folder_move_removes_the_orphaned_remote_copy() {
+    let h = harness();
+    let items = [
+        folder("D", "R", "old"),
+        file("C", "D", "f.txt", b"1", "e"),
+        folder("N", "R", "new"),
+        folder("D2", "N", "old"),
+        file("C2", "D2", "f.txt", b"1", "e"),
+    ];
+    h.apply(&items);
+    for i in items {
+        h.provider.add(i);
+    }
+    // The folder was moved to new/old and re-uploaded as D2 while the move waited.
+    h.tree.remove_file(&h.ctx.local(&rp("old/f.txt"))).unwrap();
+    h.tree.remove_dir(&h.ctx.local(&rp("old"))).unwrap();
+    run_move(&h, "D", "new/old").await;
+    assert!(h.provider.get("D").is_none(), "orphan deleted");
+    assert!(h.provider.get("D2").is_some() && h.provider.get("C2").is_some());
+}
+
+#[tokio::test]
+async fn stale_folder_move_keeps_a_copy_still_referenced_locally() {
+    let h = harness();
+    let items = [
+        folder("D", "R", "old"),
+        file("C", "D", "f.txt", b"1", "e"),
+        folder("N", "R", "new"),
+        folder("D2", "N", "old"),
+    ];
+    h.apply(&items);
+    for i in items {
+        h.provider.add(i);
+    }
+    // A child moved with the folder still points at the old remote copy.
+    h.tree
+        .rename(
+            &h.ctx.local(&rp("old/f.txt")),
+            &h.ctx.local(&rp("new/old/f.txt")),
+        )
+        .unwrap();
+    h.tree.remove_dir(&h.ctx.local(&rp("old"))).unwrap();
+    run_move(&h, "D", "new/old").await;
+    assert!(h.provider.get("D").is_some(), "not deleted");
+    assert!(h.provider.get("C").is_some());
 }
 
 #[test]
