@@ -74,7 +74,10 @@ holo login                                                     # opens the brows
 holo add-root D:\OneDrive\Test --remote /holo-test --create    # --create: create the remote folder (and parents)
 holo run                                                       # foreground; Ctrl+C to stop
 holo service install                                           # or: run in the background at logon
+holo service install --always                                  # servers: from boot, logged on or not (asks the Windows password)
 ```
+
+The same choice is in the app under *Configurações > Daemon em segundo plano*.
 
 > Start with a **test folder** (`--remote /holo-test`), not your whole drive.
 

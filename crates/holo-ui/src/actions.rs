@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::Context as _;
 use holo_cli::cmd::Ctx;
+use holo_cli::cmd::service::{self, TaskMode};
 use holo_state::OpState;
 
 #[cfg(windows)]
@@ -263,6 +264,50 @@ pub fn retry_failed(ctx: &Ctx) -> anyhow::Result<usize> {
         }
     }
     Ok(n)
+}
+
+// ------------------------------------------------------------- daemon startup
+
+/// How the daemon starts on its own: `None` only when started by hand.
+pub fn startup_mode() -> Option<TaskMode> {
+    service::task_info()
+        .map(|t| t.mode)
+        .or_else(|| service::task_installed().then_some(TaskMode::Logon))
+}
+
+/// Register (or remove, with `None`) the task that starts the daemon. In-process, so
+/// the password never shows up on a command line. `daemon` says whether one is running.
+pub fn set_startup(
+    mode: Option<TaskMode>,
+    password: Option<String>,
+    daemon: bool,
+) -> anyhow::Result<String> {
+    let Some(mode) = mode else {
+        if service::task_installed() {
+            service::delete_task()?;
+        }
+        return Ok("O daemon não inicia mais sozinho.".into());
+    };
+    let exe = sibling("holo.exe")?.canonicalize()?;
+    let exe = exe.to_string_lossy();
+    let exe = exe.strip_prefix(r"\\?\").unwrap_or(&exe);
+    service::register_task(exe, mode, password.as_deref())?;
+    match mode {
+        TaskMode::Logon => {
+            if !daemon {
+                service::run_task()?;
+            }
+            Ok("O daemon vai iniciar quando você entrar no Windows.".into())
+        }
+        TaskMode::Always => {
+            // One started in this session would end with it: hand over to the task.
+            if daemon {
+                stop_daemon()?;
+            }
+            service::run_task()?;
+            Ok("O daemon vai iniciar com o Windows, mesmo sem ninguém logado.".into())
+        }
+    }
 }
 
 // ------------------------------------------------------------- autostart

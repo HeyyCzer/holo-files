@@ -1,12 +1,13 @@
 //! "Configurações": edit `config.toml` (saved keeping its comments) plus the
-//! "start with Windows" switch.
+//! "start with Windows" switch and how the daemon starts (scheduled task).
 
 use eframe::egui::{self, RichText};
+use holo_cli::cmd::service::TaskMode;
 use holo_cli::config::{ConcurrencySetting, Config, UpdateMode};
 use holo_engine::EngineConfig;
 
 use super::{
-    App, Page, Tone,
+    App, Page, Running, Tone,
     accounts::{self, Tenant},
     icons::Icon,
     theme, widgets,
@@ -24,6 +25,10 @@ pub struct State {
     tenant_custom: String,
     /// Saved while the daemon runs: it still uses the old values.
     restart_hint: bool,
+    /// How the daemon starts on its own (the registered task), and the choice on screen.
+    startup: Option<TaskMode>,
+    startup_pick: Option<TaskMode>,
+    password: String,
 }
 
 fn lines(v: &[String]) -> String {
@@ -50,7 +55,12 @@ impl State {
             tenant: Tenant::Common,
             tenant_custom: String::new(),
             restart_hint: false,
+            startup: None,
+            startup_pick: None,
+            password: String::new(),
         };
+        s.startup = actions::startup_mode();
+        s.startup_pick = s.startup;
         s.sync_from(cfg);
         s
     }
@@ -183,6 +193,8 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ------------------------------------------------------------ general
+    let has_roots = app.snap.as_ref().is_some_and(|s| !s.roots.is_empty());
+    let mut apply_startup = false;
     widgets::card(ui, |ui| {
         widgets::section(ui, "Geral");
         grid(ui, "general", |ui| {
@@ -200,6 +212,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     }
                 },
             );
+            startup_row(ui, &mut app.settings, has_roots, &mut apply_startup);
             row(ui, "Arquivos", "", |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Abrir config.toml").clicked() {
@@ -216,6 +229,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(10.0);
+
+    if apply_startup && !app.busy() {
+        start_startup(app, daemon);
+    }
 
     let s = &mut app.settings;
     // ------------------------------------------------------------ sync
@@ -474,4 +491,81 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             Err(e) => app.say(Tone::Error, format!("Não consegui salvar: {e:#}")),
         }
     }
+}
+
+/// "Daemon em segundo plano": by hand, at logon, or always (from boot, for servers).
+fn startup_row(ui: &mut egui::Ui, s: &mut State, has_roots: bool, apply: &mut bool) {
+    row(
+        ui,
+        "Daemon em segundo plano",
+        "Sincroniza com a janela fechada. Em servidores use \"sempre\": ele volta sozinho quando o Windows reinicia.",
+        |ui| {
+            ui.vertical(|ui| {
+                ui.radio_value(&mut s.startup_pick, None, "Só quando eu iniciar");
+                ui.radio_value(
+                    &mut s.startup_pick,
+                    Some(TaskMode::Logon),
+                    "Ao entrar no Windows",
+                );
+                ui.radio_value(
+                    &mut s.startup_pick,
+                    Some(TaskMode::Always),
+                    "Sempre, mesmo sem ninguém logado",
+                );
+                if s.startup_pick == s.startup {
+                    return;
+                }
+                let always = s.startup_pick == Some(TaskMode::Always);
+                if always {
+                    ui.add_space(4.0);
+                    help(
+                        ui,
+                        "Precisa da senha da sua conta (o PIN não serve; em conta Microsoft, é a senha da conta Microsoft). O Agendador de Tarefas a guarda para entrar como você. Se a senha mudar, faça isto de novo.",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.password)
+                            .password(true)
+                            .hint_text("senha da conta (não o PIN)")
+                            .desired_width(240.0),
+                    );
+                }
+                if s.startup_pick.is_some() && !has_roots {
+                    help(ui, "Adicione uma pasta antes.");
+                }
+                let ready = (!always || !s.password.is_empty())
+                    && (s.startup_pick.is_none() || has_roots);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ready, widgets::primary("Aplicar")).clicked() {
+                        *apply = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        s.startup_pick = s.startup;
+                        s.password.clear();
+                    }
+                });
+            });
+        },
+    );
+}
+
+fn start_startup(app: &mut App, daemon: bool) {
+    let s = &mut app.settings;
+    let mode = s.startup_pick;
+    let password = (mode == Some(TaskMode::Always)).then(|| std::mem::take(&mut s.password));
+    let job = actions::Job::func(
+        "Configurando o daemon…",
+        move || actions::set_startup(mode, password, daemon),
+        app.notifier(),
+    );
+    app.running = Some(Running {
+        job,
+        ok: None,
+        after: Some(Box::new(|app, _| {
+            app.settings.startup = actions::startup_mode();
+            if app.settings.startup != app.settings.startup_pick {
+                // Failed (e.g. wrong password): keep the choice so it can be retried.
+                app.settings.password.clear();
+            }
+        })),
+    });
 }

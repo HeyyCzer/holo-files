@@ -39,7 +39,7 @@ uuid.workspace = true
 crossterm.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_System_Console", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant"] }
 
 [lints]
 workspace = true

@@ -9,10 +9,18 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum ServiceAction {
-    /// Register the logon task (and start it now unless --no-start).
+    /// Register the startup task (and start it now unless --no-start). Re-running it
+    /// keeps a task already in --always mode.
     Install {
         #[arg(long)]
         no_start: bool,
+        /// Run from boot, with nobody logged on (servers). Asks for the Windows
+        /// password, which Task Scheduler stores to log on as you.
+        #[arg(long, conflicts_with = "logon")]
+        always: bool,
+        /// Run only while you're logged on (the default; switches an --always task back).
+        #[arg(long)]
+        logon: bool,
     },
     /// Stop the daemon and remove the logon task.
     Uninstall,
