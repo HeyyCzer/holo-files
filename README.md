@@ -115,13 +115,13 @@ The tooltip shows running uploads and queue size.
 
 **Updates.** The tray checks GitHub's latest release a minute after it starts, then every
 `check_interval_hours`. For the installed version, it downloads `holo-setup-<version>.exe`,
-checks its SHA-256 against the release's `SHA256SUMS.txt`, and offers *Install update vX.Y.Z*
-in the menu. Installing runs the installer silently: it stops the daemon and the tray, replaces
+checks its SHA-256 against the release's `SHA256SUMS.txt`, and installs it as soon as nothing is
+syncing (or, in `notify` mode, offers *Install update vX.Y.Z* in the menu). Installing runs the installer silently: it stops the daemon and the tray, replaces
 the binaries and starts both again. Portable copies only get a link to the release page.
 
 ```toml
 [update]
-mode = "notify"            # "notify" (default), "auto" (install when nothing is syncing) or "off"
+mode = "auto"              # "auto" (default, install when nothing is syncing), "notify" or "off"
 check_interval_hours = 24
 ```
 

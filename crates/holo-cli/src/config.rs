@@ -56,10 +56,10 @@ pub struct SyncConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateMode {
-    /// Download in the background and offer it in the tray menu (default).
-    #[default]
+    /// Download in the background and offer it in the tray menu.
     Notify,
-    /// Download and install as soon as nothing is syncing.
+    /// Download and install as soon as nothing is syncing (default).
+    #[default]
     Auto,
     /// Never check.
     Off,
@@ -75,7 +75,7 @@ pub struct UpdateConfig {
 impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
-            mode: UpdateMode::Notify,
+            mode: UpdateMode::Auto,
             check_interval_hours: 24,
         }
     }
@@ -174,7 +174,7 @@ ignore = []
 [update]
 # Updates of the installed version (portable copies only get a notice):
 # "notify" (download and offer in the tray menu), "auto" (install when idle) or "off".
-mode = "notify"
+mode = "auto"
 check_interval_hours = 24
 "#;
 
@@ -328,6 +328,6 @@ mod tests {
     fn template_parses() {
         let cfg: Config = toml::from_str(TEMPLATE).unwrap();
         assert!(matches!(cfg.sync.concurrency(), Concurrency::Auto { .. }));
-        assert_eq!(cfg.update.mode, UpdateMode::Notify);
+        assert_eq!(cfg.update.mode, UpdateMode::Auto);
     }
 }
