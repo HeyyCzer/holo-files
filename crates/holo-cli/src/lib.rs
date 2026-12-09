@@ -14,8 +14,8 @@ pub enum ServiceAction {
     Install {
         #[arg(long)]
         no_start: bool,
-        /// Run from boot, with nobody logged on (servers). Asks for the Windows
-        /// password, which Task Scheduler stores to log on as you.
+        /// Also run with nobody logged on, within 5 minutes of boot (servers). Asks for
+        /// the account password, which Task Scheduler stores to log on as you.
         #[arg(long, conflicts_with = "logon")]
         always: bool,
         /// Run only while you're logged on (the default; switches an --always task back).

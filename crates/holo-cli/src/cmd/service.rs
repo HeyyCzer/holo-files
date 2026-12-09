@@ -5,8 +5,8 @@
 //! task without a console window (`conhost --headless`), restarted on failure, in one
 //! of two modes:
 //! - [`TaskMode::Logon`]: starts at logon in the user's session, ends with it.
-//! - [`TaskMode::Always`]: starts at boot too, whether or not the user is logged on
-//!   (servers rebooted by Windows Update). Task Scheduler stores the user's password to
+//! - [`TaskMode::Always`]: also runs with nobody logged on: up within 5 minutes of
+//!   boot (servers rebooted by Windows Update), and back if it dies. Task Scheduler stores the user's password to
 //!   log on as them, which keeps DPAPI working; the daemon then runs in session 0.
 //!
 //! `stop` asks the daemon to shut down cleanly through a named event instead of
@@ -88,11 +88,11 @@ async fn install(ctx: &Ctx, start_now: bool, always: bool, logon: bool) -> anyho
             // An --always task can't be re-registered without the password: keep it
             // when it already runs this exe (upgrades install to the same place).
             Some(t) if t.mode == TaskMode::Always && t.runs_exe(&exe) => {
-                println!("Task '{TASK_NAME}' already runs {exe} from boot; kept as is.");
+                println!("Task '{TASK_NAME}' already runs {exe} logged on or not; kept as is.");
                 return maybe_start(ctx, start_now);
             }
             Some(t) if t.mode == TaskMode::Always => bail!(
-                "task '{TASK_NAME}' runs from boot but points at another holo.exe ({}); re-run with --always (asks for the password) or --logon",
+                "task '{TASK_NAME}' runs logged on or not but points at another holo.exe ({}); re-run with --always (asks for the password) or --logon",
                 t.runs
             ),
             _ => TaskMode::Logon,
@@ -112,7 +112,8 @@ async fn install(ctx: &Ctx, start_now: bool, always: bool, logon: bool) -> anyho
             println!("Installed task '{TASK_NAME}': runs `holo run` at logon for {user}.")
         }
         TaskMode::Always => println!(
-            "Installed task '{TASK_NAME}': runs `holo run` from boot as {user}, logged on or not.\n   If the Windows password changes, run this again."
+            "Installed task '{TASK_NAME}': runs `holo run` as {user}, logged on or not
+   (within 5 minutes of boot, and again if it stops).\n   If the Windows password changes, run this again."
         ),
     }
     println!("   exe  : {exe}");
@@ -179,7 +180,7 @@ fn status(ctx: &Ctx) -> anyhow::Result<()> {
         "task   : {}",
         match task_info().map(|t| t.mode) {
             Some(TaskMode::Logon) => "installed (starts at logon)",
-            Some(TaskMode::Always) => "installed (starts at boot, logged on or not)",
+            Some(TaskMode::Always) => "installed (runs logged on or not)",
             None if task_installed() => "installed",
             None => "not installed",
         }
@@ -294,9 +295,11 @@ fn task_xml(user: &str, exe: &str, mode: TaskMode) -> String {
     let args = xml_escape(&format!("--headless \"{exe}\" run"));
     let (boot, logon_type) = match mode {
         TaskMode::Logon => ("", "InteractiveToken"),
-        // The logon trigger stays: it brings the daemon back if it was stopped.
+        // A boot trigger needs an elevated admin to register, so instead the task fires
+        // every 5 minutes (IgnoreNew: a no-op while the daemon runs). The daemon is up
+        // within 5 minutes of boot, and back within 5 minutes if it ever dies.
         TaskMode::Always => (
-            "\n    <BootTrigger>\n      <Enabled>true</Enabled>\n      <Delay>PT1M</Delay>\n    </BootTrigger>",
+            "\n    <TimeTrigger>\n      <Enabled>true</Enabled>\n      <StartBoundary>2000-01-01T00:00:00</StartBoundary>\n      <Repetition>\n        <Interval>PT5M</Interval>\n        <StopAtDurationEnd>false</StopAtDurationEnd>\n      </Repetition>\n    </TimeTrigger>",
             "Password",
         ),
     };
@@ -430,6 +433,9 @@ mod sched {
         };
         r.map(drop).map_err(|e| match e.code().0 as u32 {
             0x8007_052E => anyhow::anyhow!("wrong user name or password"),
+            0x8007_0005 => anyhow::anyhow!(
+                "access denied by Task Scheduler (is the existing '{name}' task owned by another user, or registered from an elevated prompt?)"
+            ),
             0x8007_0569 => anyhow::anyhow!(
                 "this user lacks the \"Log on as a batch job\" right (Local Security Policy > User Rights Assignment)"
             ),

@@ -493,12 +493,12 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// "Daemon em segundo plano": by hand, at logon, or always (from boot, for servers).
+/// "Daemon em segundo plano": by hand, at logon, or always (logged on or not, for servers).
 fn startup_row(ui: &mut egui::Ui, s: &mut State, has_roots: bool, apply: &mut bool) {
     row(
         ui,
         "Daemon em segundo plano",
-        "Sincroniza com a janela fechada. Em servidores use \"sempre\": ele volta sozinho quando o Windows reinicia.",
+        "Sincroniza com a janela fechada. Em servidores use \"sempre\": ele volta sozinho até 5 min depois que o Windows reinicia, e também se parar.",
         |ui| {
             ui.vertical(|ui| {
                 ui.radio_value(&mut s.startup_pick, None, "Só quando eu iniciar");

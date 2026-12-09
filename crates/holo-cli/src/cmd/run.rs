@@ -134,8 +134,11 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
     if d.running.is_empty() {
         tracing::warn!("no sync root running yet; waiting for `holo add-root`");
     }
+    // No SESSIONNAME: started by the --always task, outside any logon session.
+    let session = std::env::var("SESSIONNAME").unwrap_or_else(|_| "none (background)".into());
     tracing::info!(
         roots = d.running.len(),
+        %session,
         "holo is running; press Ctrl+C to stop"
     );
 
