@@ -478,9 +478,9 @@ dependencies = [
 
 [[package]]
 name = "cloud-filter"
-version = "0.0.7"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a2597c28698206d216fe8b2f20b47e6f493ba3e55653a1265764e3998a23159"
+checksum = "5920433a5776c8c640f41ddc5c3925e5db5db1849d9016ab401c8f3bf86b5542"
 dependencies = [
  "flagset",
  "nt-time",
