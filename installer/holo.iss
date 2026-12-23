@@ -33,6 +33,7 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 CloseApplications=no
+SetupLogging=yes
 UninstallDisplayName=holo
 UninstallDisplayIcon={app}\holo-ui.exe
 ShowLanguageDialog=no
@@ -58,6 +59,9 @@ Name: "{userprograms}\holo"; Filename: "{app}\holo-ui.exe"; Comment: "Status e c
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
   ValueName: "holo-ui"; ValueData: """{app}\holo-ui.exe"" --tray"; Tasks: autostart
 
+[UninstallDelete]
+Type: files; Name: "{app}\holo.old.exe"
+
 [Run]
 ; The logon task stores holo.exe's path: re-register it at the new location. The daemon
 ; comes back only if it was running before the upgrade.
@@ -67,6 +71,10 @@ Filename: "{app}\holo.exe"; Parameters: "service install --no-start"; Flags: run
   StatusMsg: "Atualizando o serviço do holo..."; Check: TaskWasInstalled and not DaemonWasRunning
 Filename: "{app}\holo.exe"; Parameters: "run"; Flags: runhidden nowait; \
   Check: DaemonWasRunning and not TaskWasInstalled
+; The old daemon couldn't be stopped from here (see PrepareToInstall): the new one,
+; started by the task, stops it and takes over.
+Filename: "{app}\holo.exe"; Parameters: "service start --replace"; Flags: runhidden; \
+  StatusMsg: "Reiniciando o daemon do holo..."; Check: TaskWasInstalled and DaemonIsStuck
 ; The auto-update (holo-ui) passes /relaunch=1: the tray may already have exited by the
 ; time PrepareToInstall looks for it.
 Filename: "{app}\holo-ui.exe"; Parameters: "--tray"; Flags: nowait; \
@@ -75,7 +83,7 @@ Filename: "{app}\holo-ui.exe"; Description: "Abrir o holo"; Flags: postinstall n
 
 [Code]
 var
-  TaskInstalled, TrayRunning, DaemonRunning: Boolean;
+  TaskInstalled, TrayRunning, DaemonRunning, DaemonStuck, Prepared, Installed: Boolean;
 
 function Run(const Exe, Params: String): Integer;
 begin
@@ -104,6 +112,11 @@ begin
   Result := DaemonRunning;
 end;
 
+function DaemonIsStuck(): Boolean;
+begin
+  Result := DaemonStuck;
+end;
+
 function TrayWasRunning(): Boolean;
 begin
   Result := TrayRunning;
@@ -125,9 +138,19 @@ begin
   Run(ExpandConstant('{sys}\taskkill.exe'), '/F /IM holo-ui.exe');
 end;
 
-{ Executables in use can't be replaced: stop the daemon cleanly and close the tray. }
+{ Executables in use can't be replaced: stop the daemon cleanly and close the tray.
+  An --always daemon up to 0.1.6 denies us its stop event and can't be killed without
+  admin either, but its executable can be renamed out of the way. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Holo, Old: String;
 begin
+  Result := '';
+  Prepared := True;
+  DaemonStuck := False;
+  Holo := ExpandConstant('{app}\holo.exe');
+  Old := ExpandConstant('{app}\holo.old.exe');
+  DeleteFile(Old);
   TaskInstalled := IsTaskInstalled();
   TrayRunning := IsTrayRunning();
   DaemonRunning := False;
@@ -136,10 +159,37 @@ begin
     ExtractTemporaryFile('holo.exe');
     DaemonRunning := Run(ExpandConstant('{tmp}\holo.exe'), 'service status --check') = 0;
     if DaemonRunning then
-      Run(ExpandConstant('{tmp}\holo.exe'), 'service stop');
+      DaemonStuck := Run(ExpandConstant('{tmp}\holo.exe'), 'service stop') <> 0;
+  end;
+  if DaemonStuck then
+  begin
+    Log('The daemon did not stop; moving holo.exe aside.');
+    if FileExists(Holo) and not RenameFile(Holo, Old) then
+    begin
+      Result := 'Não consegui parar o daemon do holo. Reinicie o Windows e tente de novo.';
+      Exit;
+    end;
   end;
   KillTray();
-  Result := '';
+end;
+
+{ A failed install must not leave the user without holo. }
+procedure DeinitializeSetup();
+var
+  Holo, Old: String;
+  Code: Integer;
+begin
+  if Installed or not Prepared then
+    Exit;
+  Log('Not installed: restoring the previous version.');
+  Holo := ExpandConstant('{app}\holo.exe');
+  Old := ExpandConstant('{app}\holo.old.exe');
+  if FileExists(Old) and not FileExists(Holo) then
+    RenameFile(Old, Holo);
+  if DaemonRunning and not DaemonStuck and TaskInstalled then
+    Run(Holo, 'service start');
+  if (TrayRunning or RelaunchRequested()) and not IsTrayRunning() then
+    Exec(ExpandConstant('{app}\holo-ui.exe'), '--tray', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 { ---------------------------------------------------------------- PATH }
@@ -196,6 +246,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    Installed := True;
     if WizardIsTaskSelected('path') then
       AddToPath(ExpandConstant('{app}'))
     else

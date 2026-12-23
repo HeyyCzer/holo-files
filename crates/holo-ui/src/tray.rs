@@ -17,7 +17,7 @@ use tray_icon::{
 use crate::{
     actions, icon,
     snapshot::{Snapshot, Status},
-    update::{self, Found},
+    update::{self, Found, Version},
 };
 
 const REFRESH: Duration = Duration::from_millis(1500);
@@ -80,6 +80,16 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
     let (update_tx, update_rx) = mpsc::channel::<anyhow::Result<Found>>();
     let mut checking = false;
     let mut found: Option<Found> = None;
+    let attempt = ctx.paths.data.join("update-attempt");
+    let logs = ctx.paths.logs();
+    // A version that failed to install is only tried again from the menu.
+    let mut failed = update::failed_attempt(&attempt, update::current());
+    let mut installing: Option<(Child, Version)> = None;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "tray started");
+    if let Some(v) = failed {
+        tracing::error!(version = %update::display(v), logs = %logs.display(), "the last update didn't install");
+        items.update.set_text(failed_text(v));
+    }
 
     loop {
         pump_messages();
@@ -129,10 +139,9 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
                 actions::open(&ctx.paths.logs());
             } else if id == items.update.id() {
                 match &found {
-                    Some(Found::Ready { installer, .. }) => {
-                        if install(installer, &items.update, &mut window) {
-                            return Ok(());
-                        }
+                    _ if installing.is_some() => {}
+                    Some(Found::Ready { installer, version }) => {
+                        installing = install(installer, *version, &attempt, &logs, &items.update);
                         found = None;
                     }
                     Some(Found::Manual { page, .. }) => actions::open(Path::new(page)),
@@ -143,6 +152,7 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
                     _ => {}
                 }
             } else if id == items.quit.id() {
+                tracing::info!("quit from the menu");
                 if let Some(mut c) = window.take() {
                     let _ = c.kill();
                 }
@@ -158,7 +168,7 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
             last = Instant::now() - REFRESH;
         }
 
-        if !checking && next_check.is_some_and(|t| Instant::now() >= t) {
+        if !checking && installing.is_none() && next_check.is_some_and(|t| Instant::now() >= t) {
             next_check = Some(Instant::now() + every);
             checking = true;
             start_check(&items.update, &update_tx);
@@ -168,21 +178,42 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
             items.update.set_enabled(true);
             match result {
                 Ok(f) => {
-                    items.update.set_text(update_text(&f));
+                    items.update.set_text(match &f {
+                        Found::Ready { version, .. } if failed == Some(*version) => {
+                            failed_text(*version)
+                        }
+                        f => update_text(f),
+                    });
                     found = Some(f);
                 }
-                Err(_) => items.update.set_text("Verificar atualizações (falhou)"),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "update check failed");
+                    items.update.set_text("Verificar atualizações (falhou)");
+                }
             }
         }
         // `auto`: install once nothing is in flight.
         if mode == UpdateMode::Auto
             && status != Status::Syncing
-            && let Some(Found::Ready { installer, .. }) = &found
+            && installing.is_none()
+            && let Some(Found::Ready { installer, version }) = &found
+            && failed != Some(*version)
         {
-            if install(installer, &items.update, &mut window) {
-                return Ok(());
+            installing = install(installer, *version, &attempt, &logs, &items.update);
+            if installing.is_none() {
+                failed = Some(*version);
             }
             found = None;
+        }
+        // A successful install ends this process, so an installer that ended first failed.
+        if let Some((child, version)) = &mut installing
+            && let Ok(Some(exit)) = child.try_wait()
+        {
+            tracing::error!(version = %update::display(*version), %exit, logs = %logs.display(), "the installer failed");
+            items.update.set_enabled(true);
+            items.update.set_text(failed_text(*version));
+            failed = Some(*version);
+            installing = None;
         }
 
         if last.elapsed() >= REFRESH {
@@ -261,17 +292,35 @@ fn start_check(item: &MenuItem, tx: &mpsc::Sender<anyhow::Result<Found>>) {
     });
 }
 
-/// Start the installer; `true` when it is running and the tray should exit (the installer
-/// replaces this executable and starts the tray again).
-fn install(installer: &Path, item: &MenuItem, window: &mut Option<Child>) -> bool {
-    if update::install(installer).is_err() {
-        item.set_text("Falha ao iniciar o instalador");
-        return false;
+fn failed_text(version: Version) -> String {
+    format!(
+        "Atualização {} falhou (ver logs); tentar de novo",
+        update::display(version)
+    )
+}
+
+/// Start the installer. It closes the tray and the window itself once it is ready to
+/// replace them, so until then (or if it fails) both stay up.
+fn install(
+    installer: &Path,
+    version: Version,
+    attempt: &Path,
+    logs: &Path,
+    item: &MenuItem,
+) -> Option<(Child, Version)> {
+    match update::install(installer, version, attempt, logs) {
+        Ok(child) => {
+            tracing::info!(version = %update::display(version), "installing update; the installer will close holo-ui");
+            item.set_enabled(false);
+            item.set_text(format!("Instalando {}…", update::display(version)));
+            Some((child, version))
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "couldn't start the installer");
+            item.set_text("Falha ao iniciar o instalador");
+            None
+        }
     }
-    if let Some(mut c) = window.take() {
-        let _ = c.kill();
-    }
-    true
 }
 
 /// Start the window process. If one is already open, the new one just brings it to

@@ -110,7 +110,11 @@ fn fmt_secs(s: u64) -> String {
 
 /// `holo run` holds the lock file exclusively while it runs.
 pub fn daemon_running(ctx: &Ctx) -> bool {
-    let lock = ctx.paths.lock();
+    lock_held(&ctx.paths.lock())
+}
+
+/// Whether some process holds the daemon's lock file.
+pub fn lock_held(lock: &std::path::Path) -> bool {
     if !lock.exists() {
         return false;
     }

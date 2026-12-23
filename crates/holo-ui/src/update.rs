@@ -7,7 +7,7 @@
 use std::{
     io::Read as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::Duration,
 };
 
@@ -210,9 +210,21 @@ pub fn check() -> anyhow::Result<Found> {
     })
 }
 
-/// Run the installer silently. It closes this process (and the window, and the daemon) and
-/// starts the tray again when done; the caller should exit right after.
-pub fn install(installer: &Path) -> anyhow::Result<()> {
+/// Run the installer silently, logging to `logs`. It closes this process (and the window,
+/// and the daemon) and starts the tray again when done, so if the returned process ends
+/// while the caller is still alive, the update failed.
+///
+/// `attempt` remembers the version: if the tray comes back still older than it, the
+/// update failed and [`failed_attempt`] keeps `auto` mode from trying it in a loop.
+pub fn install(
+    installer: &Path,
+    version: Version,
+    attempt: &Path,
+    logs: &Path,
+) -> anyhow::Result<Child> {
+    std::fs::write(attempt, display(version))
+        .with_context(|| format!("writing {}", attempt.display()))?;
+    let log = logs.join(format!("update-{}.log", display(version)));
     Command::new(installer)
         .args([
             "/VERYSILENT",
@@ -221,9 +233,19 @@ pub fn install(installer: &Path) -> anyhow::Result<()> {
             "/SP-",
             "/relaunch=1",
         ])
+        .arg(format!("/LOG={}", log.display()))
         .spawn()
-        .with_context(|| format!("starting {}", installer.display()))?;
-    Ok(())
+        .with_context(|| format!("starting {}", installer.display()))
+}
+
+/// The version of an earlier [`install`] that didn't get installed, if any.
+pub fn failed_attempt(attempt: &Path, current: Version) -> Option<Version> {
+    let version = parse_version(std::fs::read_to_string(attempt).ok()?.trim())?;
+    if version > current {
+        return Some(version);
+    }
+    let _ = std::fs::remove_file(attempt);
+    None
 }
 
 #[cfg(test)]
@@ -288,6 +310,17 @@ mod tests {
             hex_sha256(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn failed_attempt_is_remembered_until_installed() {
+        let file = std::env::temp_dir().join(format!("holo-attempt-{}", std::process::id()));
+        assert_eq!(failed_attempt(&file, (0, 1, 5)), None);
+        std::fs::write(&file, display((0, 1, 6))).unwrap();
+        assert_eq!(failed_attempt(&file, (0, 1, 5)), Some((0, 1, 6)));
+        assert!(file.exists());
+        assert_eq!(failed_attempt(&file, (0, 1, 6)), None);
+        assert!(!file.exists());
     }
 
     #[test]

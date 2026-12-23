@@ -1882,6 +1882,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "sha2",
+ "tracing",
  "tray-icon",
  "windows",
 ]

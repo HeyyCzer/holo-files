@@ -3,6 +3,7 @@
 pub mod cmd;
 pub mod config;
 pub mod load;
+pub mod logging;
 pub mod providers;
 
 use clap::Subcommand;
@@ -25,7 +26,12 @@ pub enum ServiceAction {
     /// Stop the daemon and remove the logon task.
     Uninstall,
     /// Start the daemon now through the task.
-    Start,
+    Start {
+        /// Replace a running daemon that `stop` can't reach (upgrades from 0.1.6 and
+        /// older in --always mode): the new one, started by the task, stops it.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Ask the running daemon to shut down cleanly.
     Stop,
     /// Show whether the task is installed and the daemon is running.

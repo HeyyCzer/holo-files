@@ -17,6 +17,8 @@ use holo_cli::{
 
 fn ctx() -> anyhow::Result<Ctx> {
     let paths = Paths::resolve()?;
+    // Not being able to log is no reason not to run.
+    let _ = holo_cli::logging::init_ui(&paths);
     let cfg = Config::load(&paths)?;
     Ctx::new(cfg, paths)
 }
@@ -57,6 +59,7 @@ fn main() {
         window::run(ctx)
     });
     if let Err(e) = result {
+        tracing::error!(error = %format!("{e:#}"), "holo-ui exited with an error");
         fatal(&format!("{e:#}"));
     }
 }

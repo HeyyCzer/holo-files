@@ -120,7 +120,10 @@ The tooltip shows running uploads and queue size.
 `check_interval_hours`. For the installed version, it downloads `holo-setup-<version>.exe`,
 checks its SHA-256 against the release's `SHA256SUMS.txt`, and installs it as soon as nothing is
 syncing (or, in `notify` mode, offers *Install update vX.Y.Z* in the menu). Installing runs the installer silently: it stops the daemon and the tray, replaces
-the binaries and starts both again. Portable copies only get a link to the release page.
+the binaries and starts both again. If that fails, the tray comes back on the old version, says so
+in its menu and doesn't retry that version by itself; the installer's log is
+`logs\update-v<version>.log`, next to the daemon's `holo.<date>.log` and the tray and window's
+`holo-ui.<date>.log` (errors and panics included). Portable copies only get a link to the release page.
 
 ```toml
 [update]

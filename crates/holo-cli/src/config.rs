@@ -147,6 +147,10 @@ impl Paths {
     pub fn lock(&self) -> PathBuf {
         self.data.join("daemon.lock")
     }
+    /// Present while a starting daemon should replace the running one.
+    pub fn takeover(&self) -> PathBuf {
+        self.data.join("daemon.takeover")
+    }
 }
 
 const TEMPLATE: &str = r#"# holo-files configuration

@@ -22,6 +22,8 @@ use super::{Ctx, daemon_running};
 use crate::ServiceAction;
 
 pub const TASK_NAME: &str = "HoloFiles";
+/// How long a daemon gets to finish what it is doing after being asked to stop.
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Event name of daemons up to 0.1.5 (session-local, one per session).
 const LEGACY_STOP_EVENT: &str = "Local\\holo-files-stop";
 
@@ -53,7 +55,8 @@ pub async fn service(ctx: &Ctx, action: ServiceAction) -> anyhow::Result<()> {
             logon,
         } => install(ctx, !no_start, always, logon).await,
         ServiceAction::Uninstall => uninstall(ctx).await,
-        ServiceAction::Start => start(),
+        ServiceAction::Start { replace: false } => start(),
+        ServiceAction::Start { replace: true } => replace(ctx).await,
         ServiceAction::Stop => stop(ctx).await,
         ServiceAction::Status { check: true } => {
             std::process::exit(if daemon_running(ctx) { 0 } else { 1 })
@@ -137,12 +140,11 @@ async fn uninstall(ctx: &Ctx) -> anyhow::Result<()> {
         println!("Task '{TASK_NAME}' is not installed.");
         return Ok(());
     }
-    if daemon_running(ctx) {
-        stop(ctx).await?;
-    }
+    // Remove the task even if the daemon can't be stopped, but still report that.
+    let stopped = stop(ctx).await;
     delete_task()?;
     println!("Removed task '{TASK_NAME}'.");
-    Ok(())
+    stopped
 }
 
 fn start() -> anyhow::Result<()> {
@@ -151,26 +153,72 @@ fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Start a daemon through the task that takes over from the running one.
+async fn replace(ctx: &Ctx) -> anyhow::Result<()> {
+    if !daemon_running(ctx) {
+        return start();
+    }
+    let request = ctx.paths.takeover();
+    std::fs::write(&request, "").context("requesting the takeover")?;
+    if let Err(e) = run_task() {
+        let _ = std::fs::remove_file(&request);
+        return Err(e);
+    }
+    // The new daemon removes the request once it holds the lock.
+    let deadline = Instant::now() + STOP_TIMEOUT + Duration::from_secs(15);
+    while request.exists() {
+        if Instant::now() >= deadline {
+            let _ = std::fs::remove_file(&request);
+            bail!("the running daemon wasn't replaced; end holo.exe as administrator or reboot");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("Replaced the running daemon.");
+    Ok(())
+}
+
+async fn wait_stopped(ctx: &Ctx, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while daemon_running(ctx) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    true
+}
+
+/// Fails unless the daemon is really gone: the installer relies on it.
 async fn stop(ctx: &Ctx) -> anyhow::Result<()> {
     if !daemon_running(ctx) {
         println!("holo is not running.");
         return Ok(());
     }
-    if signal_stop()? {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if !daemon_running(ctx) {
+    let signal = signal_stop()?;
+    match signal {
+        Signal::Sent => {
+            if wait_stopped(ctx, STOP_TIMEOUT).await {
                 println!("Stopped.");
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            println!("! daemon didn't stop within {} s", STOP_TIMEOUT.as_secs());
         }
-        println!("! daemon didn't stop within 30 s");
+        Signal::Denied => println!("! access denied to the daemon's stop event"),
+        Signal::NoListener => {}
     }
     if task_installed() {
         println!("Ending the task forcibly.");
         schtasks(&["/End", "/TN", TASK_NAME]).context("ending the scheduled task")?;
-        return Ok(());
+        // Succeeds even when Task Scheduler lost track of the process, so check.
+        if wait_stopped(ctx, Duration::from_secs(5)).await {
+            println!("Stopped.");
+            return Ok(());
+        }
+    }
+    if signal == Signal::Denied {
+        bail!(
+            "couldn't stop the running daemon: access denied. Try `holo service start --replace`, or end holo.exe as administrator"
+        );
     }
     bail!("couldn't stop the running daemon (started by hand? use Ctrl+C in its console)")
 }
@@ -503,55 +551,88 @@ fn stop_event_name() -> String {
     format!("holo-files-stop-{user}")
 }
 
-/// Set the stop event of a running daemon. `false` if none is listening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Signal {
+    Sent,
+    /// A daemon is listening, but this process may not signal it.
+    Denied,
+    NoListener,
+}
+
+/// Set the stop event of a running daemon.
 #[cfg(windows)]
-fn signal_stop() -> anyhow::Result<bool> {
-    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
-    use windows::core::HSTRING;
+pub(super) fn signal_stop() -> anyhow::Result<Signal> {
     let name = stop_event_name();
     // Our session, then session 0 (an --always daemon), then a pre-0.1.6 daemon.
-    let names = [
+    signal_first(&[
         format!("Local\\{name}"),
         format!("Global\\{name}"),
         LEGACY_STOP_EVENT.to_string(),
-    ];
+    ])
+}
+
+#[cfg(windows)]
+fn signal_first(names: &[String]) -> anyhow::Result<Signal> {
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::HSTRING;
+    let mut result = Signal::NoListener;
     for n in names {
         // SAFETY: plain Win32 calls; the handle is closed before returning.
         unsafe {
-            let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(n)) else {
-                continue;
+            let h = match OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(n)) {
+                Ok(h) => h,
+                Err(e) => {
+                    if e.code() == E_ACCESSDENIED {
+                        result = Signal::Denied;
+                    }
+                    continue;
+                }
             };
             let r = SetEvent(h);
-            let _ = windows::Win32::Foundation::CloseHandle(h);
+            let _ = CloseHandle(h);
             r.context("signalling the daemon")?;
         }
-        return Ok(true);
+        return Ok(Signal::Sent);
     }
-    Ok(false)
+    Ok(result)
 }
 
 #[cfg(not(windows))]
-fn signal_stop() -> anyhow::Result<bool> {
-    Ok(false)
+pub(super) fn signal_stop() -> anyhow::Result<Signal> {
+    Ok(Signal::NoListener)
 }
 
-/// Resolves when `holo service stop` signals the daemon. Never resolves if the
-/// event can't be created (Ctrl+C still works).
-pub async fn stop_requested() {
+/// The event `holo service stop` signals. Holds the raw handle, which stays open for
+/// the life of the process; `None` if it couldn't be created (Ctrl+C still works).
+pub(super) struct StopEvent(Option<usize>);
+
+impl StopEvent {
     #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
-        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-        use windows::core::HSTRING;
-        let name = format!("Local\\{}", stop_event_name());
-        // SAFETY: manual-reset, initially unset event; the handle lives for the process.
-        let handle = unsafe { CreateEventW(None, true, false, &HSTRING::from(name)) };
-        if let Ok(h) = handle {
-            let raw = h.0 as usize;
+    pub fn create() -> Self {
+        match create_event(&format!("Local\\{}", stop_event_name())) {
+            Ok(h) => Self(Some(h.0 as usize)),
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "no stop event; `holo service stop` won't work");
+                Self(None)
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn create() -> Self {
+        Self(None)
+    }
+
+    /// Resolves when the event is signalled.
+    pub async fn requested(self) {
+        #[cfg(windows)]
+        if let Some(raw) = self.0 {
+            use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
             let signalled = tokio::task::spawn_blocking(move || {
-                let h = windows::Win32::Foundation::HANDLE(raw as *mut _);
-                // SAFETY: `h` stays open (never closed) while we wait on it.
-                unsafe { WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 }
+                // SAFETY: the handle is never closed.
+                unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) == WAIT_OBJECT_0 }
             })
             .await
             .unwrap_or(false);
@@ -559,6 +640,140 @@ pub async fn stop_requested() {
                 return;
             }
         }
+        std::future::pending::<()>().await
     }
-    std::future::pending::<()>().await
+}
+
+/// Manual-reset, unset event that any process of this user can signal. The default
+/// security of an --always daemon (batch logon, session 0) shuts out the user's own
+/// session, so `stop` got "access denied" and upgrades couldn't replace holo.exe.
+#[cfg(windows)]
+fn create_event(name: &str) -> anyhow::Result<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+    use windows::core::HSTRING;
+    // Full access for SYSTEM, administrators and the user; medium integrity label, so a
+    // daemon with an elevated token can be signalled from a normal process.
+    let sddl = format!(
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})S:(ML;;NW;;;ME)",
+        user_sid()?
+    );
+    // SAFETY: the descriptor outlives CreateEventW and is freed once.
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .context("building the stop event's security")?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let event = CreateEventW(Some(&attrs), true, false, &HSTRING::from(name));
+        LocalFree(Some(HLOCAL(sd.0)));
+        let event = event.context("creating the stop event")?;
+        // Still set if it belongs to a predecessor that is just exiting.
+        ResetEvent(event).context("resetting the stop event")?;
+        Ok(event)
+    }
+}
+
+/// This process's user, as `S-1-5-...`.
+#[cfg(windows)]
+fn user_sid() -> anyhow::Result<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PWSTR;
+    // SAFETY: `buf` is aligned for TOKEN_USER and outlives the SID pointer inside it;
+    // the token and the string are released once.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .context("opening the process token")?;
+        // TOKEN_USER plus the largest SID (68 bytes) fits easily.
+        let mut buf = [0u64; 32];
+        let mut len = 0;
+        let r = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(&buf) as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        r.context("reading the token's user")?;
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).context("formatting the user's SID")?;
+        let sid = text.to_string();
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        Ok(sid?)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn unique(what: &str) -> String {
+        format!("Local\\holo-test-{what}-{}", uuid::Uuid::new_v4())
+    }
+
+    #[tokio::test]
+    async fn stop_event_is_signalled_by_name() {
+        let name = unique("stop");
+        let event = StopEvent(Some(create_event(&name).unwrap().0 as usize));
+        assert_eq!(signal_first(&[name]).unwrap(), Signal::Sent);
+        tokio::time::timeout(Duration::from_secs(5), event.requested())
+            .await
+            .expect("the event was signalled");
+    }
+
+    #[test]
+    fn signal_tells_denied_from_missing() {
+        use windows::Win32::Foundation::HLOCAL;
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::System::Threading::CreateEventW;
+        use windows::core::{HSTRING, w};
+
+        assert_eq!(
+            signal_first(&[unique("missing")]).unwrap(),
+            Signal::NoListener
+        );
+
+        // Like an old --always daemon's event: SYSTEM only.
+        let name = unique("denied");
+        // SAFETY: the descriptor outlives CreateEventW; the event lives for the test.
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("D:(A;;GA;;;SY)"),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .unwrap();
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            CreateEventW(Some(&attrs), true, false, &HSTRING::from(&name)).unwrap();
+            windows::Win32::Foundation::LocalFree(Some(HLOCAL(sd.0)));
+        }
+        assert_eq!(signal_first(&[name]).unwrap(), Signal::Denied);
+    }
 }

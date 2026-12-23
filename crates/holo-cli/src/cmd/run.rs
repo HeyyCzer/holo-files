@@ -32,6 +32,31 @@ fn single_instance(ctx: &Ctx) -> anyhow::Result<std::fs::File> {
         .context("another `holo run` is already running")
 }
 
+/// The lock, first stopping the running daemon if `holo service start --replace` asked
+/// for it. This process was started by the same task as that daemon, so it can reach a
+/// stop event that is closed to the user's own session.
+async fn acquire(ctx: &Ctx) -> anyhow::Result<std::fs::File> {
+    let takeover = ctx.paths.takeover();
+    let mut lock = single_instance(ctx);
+    if lock.is_err() && takeover.exists() {
+        let signal = super::service::signal_stop()?;
+        tracing::info!(?signal, "replacing the running daemon");
+        let deadline = Instant::now() + super::service::STOP_TIMEOUT;
+        while lock.is_err() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            lock = single_instance(ctx);
+        }
+        if lock.is_err() {
+            tracing::error!("the running daemon didn't stop; not replaced");
+        }
+    }
+    let lock = lock?;
+    if takeover.exists() {
+        std::fs::remove_file(&takeover).context("removing the takeover request")?;
+    }
+    Ok(lock)
+}
+
 struct Daemon<'a> {
     ctx: &'a Ctx,
     engine_cfg: holo_engine::EngineConfig,
@@ -121,7 +146,9 @@ impl Daemon<'_> {
 }
 
 pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
-    let _lock = single_instance(ctx)?;
+    let _lock = acquire(ctx).await?;
+    // Before the roots start, which can take a while: a stop meanwhile isn't missed.
+    let stop = super::service::StopEvent::create();
     let mut d = Daemon {
         ctx,
         engine_cfg: ctx.cfg.engine(&ctx.paths),
@@ -144,7 +171,7 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
 
     let mut tick = tokio::time::interval(RELOAD_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let stop = super::service::stop_requested();
+    let stop = stop.requested();
     tokio::pin!(stop);
     loop {
         tokio::select! {

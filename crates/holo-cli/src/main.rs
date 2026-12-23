@@ -135,20 +135,15 @@ fn init_logging(
         .unwrap_or_else(|_| EnvFilter::new(format!("warn,holo_cli={level},holo_engine={level},holo_onedrive={level},holo_cfapi={level},holo_auth={level}")));
     let stderr = fmt::layer().with_target(false).with_writer(std::io::stderr);
     if to_file {
-        use tracing_appender::rolling::{RollingFileAppender, Rotation};
-        // holo.YYYY-MM-DD.log (em vez de holo.log.YYYY-MM-DD) pra extensão abrir no editor
-        let appender = RollingFileAppender::builder()
-            .rotation(Rotation::DAILY)
-            .filename_prefix("holo")
-            .filename_suffix("log")
-            .build(paths.logs())
-            .expect("falha ao criar o appender de log");
+        let appender =
+            holo_cli::logging::appender(paths, "holo").expect("falha ao criar o appender de log");
         let (writer, guard) = tracing_appender::non_blocking(appender);
         tracing_subscriber::registry()
             .with(filter)
             .with(stderr)
             .with(fmt::layer().with_ansi(false).json().with_writer(writer))
             .init();
+        holo_cli::logging::log_panics();
         Some(guard)
     } else {
         tracing_subscriber::registry()
@@ -163,7 +158,22 @@ fn init_logging(
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let paths = Paths::resolve()?;
-    let _guard = init_logging(cli.verbose, &paths, matches!(cli.command, Command::Run));
+    let daemon = matches!(cli.command, Command::Run);
+    let _guard = init_logging(cli.verbose, &paths, daemon);
+    let lock = paths.lock();
+    let result = execute(cli, paths).await;
+    // Nobody sees the background daemon's stderr. A second instance giving up is routine
+    // (the --always task tries every 5 minutes), so that isn't logged.
+    if daemon
+        && let Err(e) = &result
+        && !cmd::lock_held(&lock)
+    {
+        tracing::error!(error = %format!("{e:#}"), "daemon exited with an error");
+    }
+    result
+}
+
+async fn execute(cli: Cli, paths: Paths) -> anyhow::Result<()> {
     let cfg = Config::load(&paths)?;
     let ctx = cmd::Ctx::new(cfg, paths)?;
 
