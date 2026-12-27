@@ -23,7 +23,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 sha2.workspace = true
 tracing.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence"] }
-tray-icon = "0.27"
+tray-icon = "0.29"
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 rfd = { version = "0.18", default-features = false }
 
