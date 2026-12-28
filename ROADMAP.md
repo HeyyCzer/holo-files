@@ -1,5 +1,13 @@
 # Roadmap: holo-files (cliente OneDrive otimizado, com Files On-Demand)
 
+> **Atualização (2026-12-28):** além do OneDrive no Windows, o holo agora sincroniza com o
+> **Google Drive** e roda no **macOS e Linux** como sincronizador simples (arquivos sempre
+> completos, sem integração com o sistema). O plano abaixo descreve o MVP original; o README
+> descreve a arquitetura atual.
+>
+> Próximos passos dessa parte: validar com uma conta Google real, serviço em launchd/systemd em
+> uso contínuo, drives compartilhados e bandeja/janela fora do Windows.
+
 ## Objetivo
 
 Cliente de sincronização bidirecional para OneDrive no **Windows**, construído sobre a **Microsoft Graph API oficial**, mais rápido e previsível que o cliente oficial para o uso de um desenvolvedor:
