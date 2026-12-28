@@ -5,10 +5,13 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::mpsc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use holo_cli::{cmd::Ctx, config::UpdateMode};
+use holo_cli::{
+    cmd::Ctx,
+    config::{Config, Paths, UpdateChannel, UpdateConfig, UpdateMode},
+};
 use tray_icon::{
     MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
@@ -74,19 +77,18 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
     let (done_tx, done_rx) = mpsc::channel::<String>();
     let mut busy = false;
     // Updates: checked in the background; `found` is the last result.
-    let mode = ctx.cfg.update.mode;
-    let every = Duration::from_secs(ctx.cfg.update.check_interval_hours.max(1) * 3600);
-    let mut next_check = (mode != UpdateMode::Off).then(|| Instant::now() + FIRST_CHECK);
-    let (update_tx, update_rx) = mpsc::channel::<anyhow::Result<Found>>();
+    let mut settings = Settings::new(&ctx);
+    let mut schedule = Schedule::new(&settings.update, Instant::now());
+    let (update_tx, update_rx) = mpsc::channel::<Checked>();
     let mut checking = false;
     let mut found: Option<Found> = None;
     let attempt = ctx.paths.data.join("update-attempt");
     let logs = ctx.paths.logs();
     // A version that failed to install is only tried again from the menu.
-    let mut failed = update::failed_attempt(&attempt, update::current());
+    let mut failed = update::failed_attempt(&attempt, &update::current());
     let mut installing: Option<(Child, Version)> = None;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "tray started");
-    if let Some(v) = failed {
+    if let Some(v) = &failed {
         tracing::error!(version = %update::display(v), logs = %logs.display(), "the last update didn't install");
         items.update.set_text(failed_text(v));
     }
@@ -141,13 +143,13 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
                 match &found {
                     _ if installing.is_some() => {}
                     Some(Found::Ready { installer, version }) => {
-                        installing = install(installer, *version, &attempt, &logs, &items.update);
+                        installing = install(installer, version, &attempt, &logs, &items.update);
                         found = None;
                     }
                     Some(Found::Manual { page, .. }) => actions::open(Path::new(page)),
                     _ if !checking => {
                         checking = true;
-                        start_check(&items.update, &update_tx);
+                        start_check(settings.update.channel(), &items.update, &update_tx);
                     }
                     _ => {}
                 }
@@ -168,19 +170,31 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
             last = Instant::now() - REFRESH;
         }
 
-        if !checking && installing.is_none() && next_check.is_some_and(|t| Instant::now() >= t) {
-            next_check = Some(Instant::now() + every);
-            checking = true;
-            start_check(&items.update, &update_tx);
+        // On every turn, so that nothing is installed against settings just saved.
+        if let Some(old) = settings.reload(&ctx.paths) {
+            schedule.changed(&old, &settings.update, Instant::now());
+            if old.channel() != settings.update.channel() {
+                found = None;
+                if !checking && installing.is_none() {
+                    items.update.set_text(CHECK_TEXT);
+                }
+            }
         }
-        if let Ok(result) = update_rx.try_recv() {
+        if !checking && installing.is_none() && schedule.due(Instant::now()) {
+            schedule.checked(&settings.update, Instant::now());
+            checking = true;
+            start_check(settings.update.channel(), &items.update, &update_tx);
+        }
+        if let Ok((channel, result)) = update_rx.try_recv() {
             checking = false;
             items.update.set_enabled(true);
             match result {
+                // Switched meanwhile.
+                _ if channel != settings.update.channel() => items.update.set_text(CHECK_TEXT),
                 Ok(f) => {
                     items.update.set_text(match &f {
-                        Found::Ready { version, .. } if failed == Some(*version) => {
-                            failed_text(*version)
+                        Found::Ready { version, .. } if failed.as_ref() == Some(version) => {
+                            failed_text(version)
                         }
                         f => update_text(f),
                     });
@@ -193,15 +207,15 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
             }
         }
         // `auto`: install once nothing is in flight.
-        if mode == UpdateMode::Auto
+        if settings.update.mode == UpdateMode::Auto
             && status != Status::Syncing
             && installing.is_none()
             && let Some(Found::Ready { installer, version }) = &found
-            && failed != Some(*version)
+            && failed.as_ref() != Some(version)
         {
-            installing = install(installer, *version, &attempt, &logs, &items.update);
+            installing = install(installer, version, &attempt, &logs, &items.update);
             if installing.is_none() {
-                failed = Some(*version);
+                failed = Some(version.clone());
             }
             found = None;
         }
@@ -209,10 +223,10 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
         if let Some((child, version)) = &mut installing
             && let Ok(Some(exit)) = child.try_wait()
         {
-            tracing::error!(version = %update::display(*version), %exit, logs = %logs.display(), "the installer failed");
+            tracing::error!(version = %update::display(version), %exit, logs = %logs.display(), "the installer failed");
             items.update.set_enabled(true);
-            items.update.set_text(failed_text(*version));
-            failed = Some(*version);
+            items.update.set_text(failed_text(version));
+            failed = Some(version.clone());
             installing = None;
         }
 
@@ -265,34 +279,118 @@ pub fn run(ctx: Ctx) -> anyhow::Result<()> {
     }
 }
 
+/// The `[update]` settings, which take effect as soon as the window saves them.
+struct Settings {
+    update: UpdateConfig,
+    /// When the file they came from was written.
+    written: Option<SystemTime>,
+}
+
+impl Settings {
+    fn new(ctx: &Ctx) -> Self {
+        Self {
+            update: ctx.cfg.update.clone(),
+            // Not known: it may have changed since `ctx` was loaded.
+            written: None,
+        }
+    }
+
+    /// Read them again if the file changed. Returns the old ones if they are different.
+    fn reload(&mut self, paths: &Paths) -> Option<UpdateConfig> {
+        let written = std::fs::metadata(&paths.config_file)
+            .and_then(|m| m.modified())
+            .ok()?;
+        if self.written.replace(written) == Some(written) {
+            return None;
+        }
+        match Config::load(paths) {
+            Ok(cfg) if cfg.update != self.update => {
+                Some(std::mem::replace(&mut self.update, cfg.update))
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "keeping the previous update settings");
+                None
+            }
+        }
+    }
+}
+
+/// When to look for updates without being asked.
+struct Schedule {
+    next: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Schedule {
+    fn new(cfg: &UpdateConfig, now: Instant) -> Self {
+        Self {
+            next: (cfg.mode != UpdateMode::Off).then(|| now + FIRST_CHECK),
+            last: None,
+        }
+    }
+
+    fn every(cfg: &UpdateConfig) -> Duration {
+        Duration::from_secs(cfg.check_interval_hours.max(1).saturating_mul(3600))
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_some_and(|t| now >= t)
+    }
+
+    fn checked(&mut self, cfg: &UpdateConfig, now: Instant) {
+        self.last = Some(now);
+        self.next = now.checked_add(Self::every(cfg));
+    }
+
+    /// The settings changed from `old` to `new`.
+    fn changed(&mut self, old: &UpdateConfig, new: &UpdateConfig, now: Instant) {
+        self.next = if new.mode == UpdateMode::Off {
+            None
+        } else if old.mode == UpdateMode::Off || old.channel() != new.channel() {
+            Some(now)
+        } else if self.due(now) {
+            // Still waiting for the check in flight, perhaps of another channel.
+            self.next
+        } else if let Some(last) = self.last {
+            last.checked_add(Self::every(new))
+        } else {
+            self.next
+        };
+    }
+}
+
 const CHECK_TEXT: &str = "Verificar atualizações";
 
 fn update_text(found: &Found) -> String {
     match found {
         Found::UpToDate => format!(
             "holo está atualizado ({})",
-            update::display(update::current())
+            update::display(&update::current())
         ),
         Found::Ready { version, .. } => {
-            format!("Instalar atualização {}", update::display(*version))
+            format!("Instalar atualização {}", update::display(version))
         }
         Found::Manual { version, .. } => {
-            format!("Baixar {} (abre o GitHub)", update::display(*version))
+            format!("Baixar {} (abre o GitHub)", update::display(version))
         }
     }
 }
 
+/// What a check found, and the channel it looked at.
+type Checked = (UpdateChannel, anyhow::Result<Found>);
+
 /// Check for updates on a background thread; the result arrives on `tx`.
-fn start_check(item: &MenuItem, tx: &mpsc::Sender<anyhow::Result<Found>>) {
+fn start_check(channel: UpdateChannel, item: &MenuItem, tx: &mpsc::Sender<Checked>) {
     item.set_enabled(false);
     item.set_text("Procurando atualizações…");
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(update::check());
+        let _ = tx.send((channel, update::check(channel)));
     });
 }
 
-fn failed_text(version: Version) -> String {
+fn failed_text(version: &Version) -> String {
     format!(
         "Atualização {} falhou (ver logs); tentar de novo",
         update::display(version)
@@ -303,7 +401,7 @@ fn failed_text(version: Version) -> String {
 /// replace them, so until then (or if it fails) both stay up.
 fn install(
     installer: &Path,
-    version: Version,
+    version: &Version,
     attempt: &Path,
     logs: &Path,
     item: &MenuItem,
@@ -313,7 +411,7 @@ fn install(
             tracing::info!(version = %update::display(version), "installing update; the installer will close holo-ui");
             item.set_enabled(false);
             item.set_text(format!("Instalando {}…", update::display(version)));
-            Some((child, version))
+            Some((child, version.clone()))
         }
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "couldn't start the installer");
@@ -367,4 +465,91 @@ fn wait_for_input(timeout: Duration) {
     }
     #[cfg(not(windows))]
     std::thread::sleep(timeout);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(mode: UpdateMode, channel: UpdateChannel, hours: u64) -> UpdateConfig {
+        UpdateConfig {
+            mode,
+            channel: Some(channel),
+            check_interval_hours: hours,
+        }
+    }
+
+    #[test]
+    fn changed_settings_reschedule_the_check() {
+        use UpdateChannel::{Beta, Stable};
+        let hour = Duration::from_secs(3600);
+        let start = Instant::now();
+        let stable = cfg(UpdateMode::Auto, Stable, 24);
+        let mut s = Schedule::new(&stable, start);
+        assert!(!s.due(start) && s.due(start + FIRST_CHECK));
+        s.checked(&stable, start);
+        assert!(!s.due(start + 23 * hour) && s.due(start + 24 * hour));
+
+        // More often, counted from the last check.
+        let often = cfg(UpdateMode::Notify, Stable, 2);
+        s.changed(&stable, &often, start + hour);
+        assert!(!s.due(start + hour) && s.due(start + 2 * hour));
+        // Another channel: right away.
+        let beta = cfg(UpdateMode::Notify, Beta, 2);
+        s.changed(&often, &beta, start + hour);
+        assert!(s.due(start + hour));
+        // Still right away if something else changes before that check can start.
+        let auto = cfg(UpdateMode::Auto, Beta, 24);
+        s.changed(&beta, &auto, start + hour);
+        assert!(s.due(start + hour));
+        s.checked(&beta, start + hour);
+        // Off, and on again.
+        let off = cfg(UpdateMode::Off, Beta, 2);
+        s.changed(&beta, &off, start + hour);
+        assert!(!s.due(start + 100 * hour));
+        s.changed(&off, &beta, start + 2 * hour);
+        assert!(s.due(start + 2 * hour));
+        // Never checked by itself when off, whatever the channel.
+        s.changed(&beta, &cfg(UpdateMode::Off, Stable, 2), start + 2 * hour);
+        assert!(!s.due(start + 100 * hour));
+    }
+
+    #[test]
+    fn settings_are_read_again_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("holo-tray-{}", std::process::id()));
+        let paths = Paths {
+            config_file: dir.join("config.toml"),
+            data: dir.clone(),
+        };
+        let mut config = Config::load(&paths).unwrap();
+        let mut s = Settings {
+            update: config.update.clone(),
+            written: None,
+        };
+        assert_eq!(s.reload(&paths), None);
+        let rewrite = |text: Option<&str>, config: &Config, age: u64| {
+            match text {
+                Some(t) => std::fs::write(&paths.config_file, t).unwrap(),
+                None => config.save(&paths).unwrap(),
+            }
+            // Filesystems may be too coarse to tell two quick writes apart.
+            let f = std::fs::File::options()
+                .write(true)
+                .open(&paths.config_file)
+                .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        };
+        let before = config.update.clone();
+        config.update.channel = Some(UpdateChannel::Beta);
+        rewrite(None, &config, 50);
+        assert_eq!(s.reload(&paths), Some(before));
+        assert_eq!(s.update.channel(), UpdateChannel::Beta);
+        assert_eq!(s.reload(&paths), None);
+        // Being edited by hand: the last good settings stay.
+        rewrite(Some("[update\nchannel ="), &config, 40);
+        assert_eq!(s.reload(&paths), None);
+        assert_eq!(s.update.channel(), UpdateChannel::Beta);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

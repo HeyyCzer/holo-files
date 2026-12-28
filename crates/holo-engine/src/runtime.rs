@@ -1,12 +1,14 @@
-//! Wiring: build a root's context, connect Cloud Filter callbacks, spawn its tasks.
+//! Wiring: build a root's context, connect its local backend, spawn its tasks.
 
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::Ordering},
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
 use holo_core::{CloudProvider, ignore_rules::IgnoreRules};
+use holo_local::{CallbackHandler, Connection, LocalBackend, LocalEvent, ProviderState};
 use holo_state::{RootRecord, StateStore};
 use tokio::{
     sync::{Notify, mpsc, watch},
@@ -14,36 +16,39 @@ use tokio::{
 };
 
 use crate::{
-    EngineConfig, LocalTree,
+    EngineConfig,
     context::{RootContext, Suppressor},
     local, ops, remote,
 };
 
 /// How often a paused root checks whether it was resumed.
-const PAUSE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+const PAUSE_CHECK: Duration = Duration::from_secs(2);
+/// How often to look whether an unmounted drive is back.
+const RECONNECT: Duration = Duration::from_secs(30);
+/// How soon to connect again if that worked but the watcher stops once more: likely for
+/// a reason that stays, like the system's limit of watched folders.
+const RECONNECT_LATER: Duration = Duration::from_secs(15 * 60);
 
 pub struct RootHandle {
     pub ctx: Arc<RootContext>,
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
-    #[cfg(windows)]
-    _connection: Option<holo_cfapi::root::RootConnection>,
-}
-
-pub struct StartOptions {
-    /// Connect Cloud Filter callbacks (false in tests).
-    pub connect_cloud_filter: bool,
-    /// Machine load source for adaptive concurrency.
-    pub load: Option<Arc<dyn crate::adaptive::LoadProbe>>,
+    backend: Arc<dyn LocalBackend>,
+    handler: Arc<dyn CallbackHandler>,
+    /// `None` while the backend can't be reached (drive not mounted).
+    connection: Option<Box<dyn Connection>>,
+    /// When to try again if `ctx.unwatched`.
+    reconnect_at: Instant,
 }
 
 pub async fn start_root(
     root: RootRecord,
     provider: Arc<dyn CloudProvider>,
     state: Arc<StateStore>,
-    tree: Arc<dyn LocalTree>,
+    backend: Arc<dyn LocalBackend>,
     cfg: EngineConfig,
-    opts: StartOptions,
+    // Machine load source for adaptive concurrency.
+    load: Option<Arc<dyn crate::adaptive::LoadProbe>>,
 ) -> anyhow::Result<RootHandle> {
     let local_root = PathBuf::from(&root.local_path);
     let ignore = IgnoreRules::load(&local_root, cfg.use_default_ignores, &cfg.ignore)
@@ -54,7 +59,7 @@ pub async fn start_root(
         local_root,
         provider,
         state,
-        tree,
+        tree: backend.tree(),
         ignore: RwLock::new(Arc::new(ignore)),
         cfg,
         suppress: Suppressor::default(),
@@ -63,24 +68,22 @@ pub async fn start_root(
         events: events_tx,
         pull_failures: Default::default(),
         dir_lock: Default::default(),
-        load: opts.load.clone(),
+        tree_lock: Default::default(),
+        unwatched: Default::default(),
+        stopping: Default::default(),
+        name_conflicts: Default::default(),
+        uploading: Default::default(),
+        load,
     });
 
-    #[cfg(windows)]
-    let connection = if opts.connect_cloud_filter {
-        let handler = Arc::new(crate::hydrate::Handler::new(
-            ctx.clone(),
-            tokio::runtime::Handle::current(),
-        ));
-        let conn = holo_cfapi::root::connect(&ctx.local_root, handler, ctx.cfg.min_fetch)
-            .with_context(|| format!("connecting sync root {}", ctx.local_root.display()))?;
-        conn.set_status(holo_cfapi::root::ProviderState::Populating);
-        Some(conn)
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    let _ = opts;
+    let handler: Arc<dyn CallbackHandler> = Arc::new(crate::hydrate::Handler::new(
+        ctx.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    let connection = backend
+        .connect(handler.clone(), ctx.cfg.min_fetch)
+        .with_context(|| format!("connecting sync root {}", ctx.local_root.display()))?;
+    connection.set_status(ProviderState::Populating);
 
     // Nested `.holoignore` files (after connecting: reading one may hydrate it).
     {
@@ -136,8 +139,10 @@ pub async fn start_root(
         ctx,
         shutdown: shutdown_tx,
         tasks: vec![poller, local, executor],
-        #[cfg(windows)]
-        _connection: connection,
+        backend,
+        handler,
+        connection: Some(connection),
+        reconnect_at: Instant::now(),
     })
 }
 
@@ -148,8 +153,35 @@ impl RootHandle {
         self.ctx.wake_ops.notify_one();
     }
 
-    /// Stop tasks, then disconnect callbacks (placeholders and registration remain).
+    /// Restore a mirror's lost connection. Call regularly.
+    pub fn keep_connected(&mut self) {
+        let lost = self.ctx.unwatched.load(Ordering::Relaxed) && !self.ctx.tree.on_demand();
+        if !lost || Instant::now() < self.reconnect_at {
+            return;
+        }
+        self.connection = None;
+        // First: connecting may already report that watching failed again.
+        self.ctx.unwatched.store(false, Ordering::Relaxed);
+        match self
+            .backend
+            .connect(self.handler.clone(), self.ctx.cfg.min_fetch)
+        {
+            Ok(c) => {
+                self.connection = Some(c);
+                self.reconnect_at = Instant::now() + RECONNECT_LATER;
+                self.handler.notify(LocalEvent::Rescan);
+            }
+            Err(e) => {
+                tracing::debug!(root = self.ctx.id(), error = %e, "not connected yet");
+                self.ctx.unwatched.store(true, Ordering::Relaxed);
+                self.reconnect_at = Instant::now() + RECONNECT;
+            }
+        }
+    }
+
+    /// Stop tasks, then disconnect (files and registration remain).
     pub async fn shutdown(self) {
+        self.ctx.stopping.store(true, Ordering::Relaxed);
         let _ = self.shutdown.send(true);
         for t in self.tasks {
             let _ = t.await;

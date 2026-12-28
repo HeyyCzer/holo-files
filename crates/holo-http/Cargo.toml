@@ -1,0 +1,21 @@
+[package]
+name = "holo-http"
+description = "HTTP client shared by the providers: auth, concurrency limit, retries, throttling, streaming"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+holo-core.workspace = true
+holo-auth.workspace = true
+futures.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

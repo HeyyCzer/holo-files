@@ -70,7 +70,7 @@ fn onboarding(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             widgets::step_number(ui, 1, has_account);
-            ui.label("Conecte uma conta do OneDrive");
+            ui.label("Conecte uma conta do OneDrive ou do Google Drive");
             if !has_account && ui.add(widgets::primary("Conectar conta")).clicked() {
                 app.page = Page::Accounts;
                 app.accounts_ui.open_wizard();
@@ -378,7 +378,7 @@ pub fn modals(app: &mut App, ctx: &egui::Context) {
             widgets::warning(
                 ui,
                 format!(
-                    "{held} operação(ões) serão executadas. Exclusões retidas apagam os itens na nuvem (vão para a lixeira do OneDrive)."
+                    "{held} operação(ões) serão executadas. Exclusões retidas apagam os itens na nuvem (vão para a lixeira do serviço)."
                 ),
             );
             ui.add_space(10.0);
@@ -403,7 +403,7 @@ pub fn modals(app: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new("Descartar operações retidas?").size(17.0).strong());
             ui.add_space(6.0);
             ui.label(format!(
-                "{held} operação(ões) retidas serão removidas da fila sem executar: nada é apagado na nuvem."
+                "{held} operação(ões) retidas serão removidas da fila sem executar: nada é apagado na nuvem, e os itens que você tinha excluído voltam para a pasta."
             ));
             ui.add_space(10.0);
             ui.horizontal(|ui| {

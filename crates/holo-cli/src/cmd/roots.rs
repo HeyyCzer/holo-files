@@ -2,66 +2,41 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use chrono::Utc;
-use holo_core::{CloudProvider, ProviderError, ProviderKind, RemoteItem};
+use holo_core::{CloudProvider, ProviderError, RemoteItem};
 use holo_state::RootRecord;
 
 use super::Ctx;
-use crate::providers;
+use crate::{platform, providers};
 
-pub const PROVIDER_NAME: &str = "HoloFiles";
-
-pub fn sync_root_spec(
-    root: &RootRecord,
-    account_label: &str,
-    kind: ProviderKind,
-) -> holo_cfapi::SyncRootSpec {
-    let remote = if root.remote_path == "/" {
-        String::new()
-    } else {
-        format!(" {}", root.remote_path)
-    };
-    holo_cfapi::SyncRootSpec {
-        provider_name: PROVIDER_NAME.into(),
-        account_key: root.id.clone(),
-        display_name: format!("Holo - {account_label}{remote}"),
-        path: PathBuf::from(&root.local_path),
-        icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        recycle_bin_url: match kind {
-            ProviderKind::OneDrive => Some("https://onedrive.live.com/?v=recyclebin".into()),
-            ProviderKind::GoogleDrive => Some("https://drive.google.com/drive/trash".into()),
-        },
-    }
+/// Folders inside or around each other. Compared without regard to case, like the names
+/// of most of the disks this runs on.
+fn overlap(a: &Path, b: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let (a, b) = (lower(a), lower(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 pub fn validate_local(ctx: &Ctx, local: &Path) -> anyhow::Result<PathBuf> {
-    let local = std::path::absolute(local)?;
-    let s = local.to_string_lossy().to_lowercase();
-    if let Ok(tmp) = std::env::var("TEMP")
-        && s.starts_with(&tmp.to_lowercase())
-    {
-        bail!("sync roots under %TEMP% are rejected by Windows; pick another folder");
-    }
+    let local = platform::resolve(local)?;
     for r in ctx.state.roots()? {
-        let other = r.local_path.to_lowercase();
-        if s == other
-            || s.starts_with(&format!("{other}\\"))
-            || other.starts_with(&format!("{s}\\"))
-        {
+        if overlap(&local, Path::new(&r.local_path)) {
             bail!("overlaps existing sync root {}", r.local_path);
         }
     }
-    #[cfg(windows)]
-    match holo_cfapi::root::owner(&local)? {
-        Some(owner) if owner == PROVIDER_NAME => {
-            bail!("{} is already inside a holo sync root", local.display())
+    // Its own files change with every change it syncs.
+    let own = [
+        Some(ctx.paths.data.as_path()),
+        ctx.paths.config_file.parent(),
+    ];
+    for dir in own.into_iter().flatten() {
+        if overlap(&local, &platform::resolve(dir)?) {
+            bail!(
+                "{} holds holo's own data; pick another folder",
+                dir.display()
+            );
         }
-        Some(owner) => bail!(
-            "{} is inside a sync root managed by '{owner}' (e.g. the official OneDrive client). Unlink that client from this folder first, or pick a folder outside it.",
-            local.display()
-        ),
-        None => {}
     }
+    platform::check_folder(&local)?;
     Ok(local)
 }
 
@@ -140,18 +115,7 @@ pub async fn add(
         cursor: None,
         created_at: Utc::now(),
     };
-    #[cfg(windows)]
-    {
-        if !holo_cfapi::root::is_supported() {
-            bail!("this Windows build does not support the Cloud Filter API");
-        }
-        let label = account
-            .email
-            .clone()
-            .unwrap_or(account.display_name.clone());
-        holo_cfapi::root::register(&sync_root_spec(&root, &label, account.provider))
-            .context("registering the sync root with Windows (the folder must be on NTFS)")?;
-    }
+    platform::register(&root, &account)?;
     ctx.state.insert_root(&root)?;
     println!(
         "Added sync root {} ↔ {}:{}  (id {})",
@@ -164,42 +128,10 @@ pub async fn add(
 pub fn remove(ctx: &Ctx, key: &str, yes: bool) -> anyhow::Result<()> {
     let root = ctx.root(key)?;
     if !yes {
-        bail!(
-            "this unregisters {} from Windows: files available only in the cloud will disappear locally \
-             (they stay in the cloud), fully downloaded files remain as normal files. Re-run with --yes.",
-            root.local_path
-        );
+        bail!("{} Re-run with --yes.", platform::remove_warning(&root));
     }
-    #[cfg(windows)]
-    {
-        let account = ctx.account(Some(&root.account_id))?;
-        let spec = sync_root_spec(&root, &account.display_name, account.provider);
-        // A running daemon holds the Cloud Filter connection, which blocks
-        // unregistering. Disabling the root makes it let go within a few seconds.
-        ctx.state.set_root_enabled(&root.id, false)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            if !holo_cfapi::root::is_registered(&spec).unwrap_or(true) {
-                break;
-            }
-            match holo_cfapi::root::unregister(&spec) {
-                Ok(()) => break,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                // Keep the DB record (disabled): deleting it would orphan the Windows
-                // registration (Explorer entry stays) with no way to retry from holo.
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!(
-                            "unregistering {} from Windows failed; the root is now disabled, retry `holo remove-root`",
-                            root.local_path
-                        )
-                    });
-                }
-            }
-        }
-    }
+    ctx.state.set_root_enabled(&root.id, false)?;
+    platform::unregister(ctx, &root)?;
     ctx.state.delete_root(&root.id)?;
     println!("Removed sync root {}", root.local_path);
     Ok(())

@@ -192,3 +192,48 @@ fn activity_merges_downloads_and_is_bounded() {
     assert_eq!(r.len() as i64, ACTIVITY_KEEP);
     assert_eq!(r[0].kind, Some(ActivityKind::Uploaded));
 }
+
+#[test]
+fn downloads_wait_for_everything_else() {
+    let s = store_with_root();
+    s.enqueue_op("root", "download", "1").unwrap();
+    s.enqueue_op("root", "upload", "2").unwrap();
+    s.enqueue_op("root", "download", "3").unwrap();
+    s.enqueue_op("root", "delete", "4").unwrap();
+    let due = |limit| -> Vec<String> {
+        let ops = s.due_ops("root", limit).unwrap();
+        ops.into_iter().map(|o| o.payload).collect()
+    };
+    assert_eq!(due(10), ["2", "4", "1", "3"]);
+    assert_eq!(due(3), ["2", "4", "1"]);
+}
+
+#[test]
+fn holding_an_op_twice_keeps_one() {
+    let s = store_with_root();
+    let id = s.enqueue_held_op("root", "delete", "x", "why").unwrap();
+    assert_eq!(s.enqueue_held_op("root", "delete", "x", "why").unwrap(), id);
+    // The same op once confirmed is another one: it must not be held up by this.
+    assert_ne!(s.enqueue_op("root", "delete", "x").unwrap(), id);
+}
+
+#[test]
+fn a_new_attempt_replaces_the_failed_one() {
+    let s = store_with_root();
+    let id = s.enqueue_op("root", "upload", "x").unwrap();
+    s.set_op_state(id, OpState::Failed, Some("no")).unwrap();
+    s.enqueue_op("root", "upload", "x").unwrap();
+    let ops = s.ops(None).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].state, OpState::Pending);
+}
+
+#[test]
+fn deferring_is_not_a_failed_attempt() {
+    let s = store_with_root();
+    let id = s.enqueue_op("root", "upload", "x").unwrap();
+    s.defer_op(id, "busy", Utc::now()).unwrap();
+    assert_eq!(s.ops(None).unwrap()[0].attempts, 0);
+    s.retry_op(id, "broken", Utc::now()).unwrap();
+    assert_eq!(s.ops(None).unwrap()[0].attempts, 1);
+}

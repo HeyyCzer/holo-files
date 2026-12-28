@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::{AuthError, AuthResult, TokenSet};
 
@@ -9,8 +12,8 @@ pub trait TokenStore: Send + Sync {
     fn delete(&self, key: &str) -> AuthResult<()>;
 }
 
-/// One file per account. On Windows the content is encrypted with DPAPI
-/// (`CryptProtectData`, current-user scope), so only this Windows user can read it.
+/// One file per account that only this user can read: encrypted with DPAPI
+/// (`CryptProtectData`, current-user scope) on Windows, by file permissions elsewhere.
 pub struct FileTokenStore {
     dir: PathBuf,
 }
@@ -19,6 +22,11 @@ impl FileTokenStore {
     pub fn new(dir: impl Into<PathBuf>) -> AuthResult<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self { dir })
     }
 
@@ -56,7 +64,7 @@ impl TokenStore for FileTokenStore {
         let data = protect::protect(&plain)?;
         let path = self.path(key);
         let tmp = path.with_extension("token.tmp");
-        std::fs::write(&tmp, data)?;
+        write_private(&tmp, &data)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -67,6 +75,19 @@ impl TokenStore for FileTokenStore {
             _ => Ok(()),
         }
     }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    // Permissions only apply to files being created.
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    f.write_all(data)?;
+    // A half-written refresh token after a power cut would mean signing in again.
+    f.sync_all()
 }
 
 #[cfg(windows)]
@@ -141,7 +162,7 @@ mod protect {
 
 #[cfg(not(windows))]
 mod protect {
-    // Non-Windows builds exist only for CI / tests; tokens are stored unencrypted.
+    // The file permissions protect the tokens.
     use crate::AuthResult;
     pub fn protect(plain: &[u8]) -> AuthResult<Vec<u8>> {
         Ok(plain.to_vec())
@@ -156,7 +177,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_encrypted() {
+    fn roundtrip_and_kept_private() {
         let dir = std::env::temp_dir().join(format!("holo-auth-test-{}", std::process::id()));
         let store = FileTokenStore::new(&dir).unwrap();
         let t = TokenSet {
@@ -166,9 +187,18 @@ mod tests {
             scope: None,
         };
         store.save("acc:1", &t).unwrap();
-        let raw = std::fs::read(dir.join("acc_1.token")).unwrap();
+        let file = dir.join("acc_1.token");
         #[cfg(windows)]
-        assert!(!String::from_utf8_lossy(&raw).contains("\"access_token\""));
+        {
+            let raw = std::fs::read(&file).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("\"access_token\""));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
+        }
         let back = store.load("acc:1").unwrap().unwrap();
         assert_eq!(back.refresh_token.as_deref(), Some("r"));
         store.delete("acc:1").unwrap();

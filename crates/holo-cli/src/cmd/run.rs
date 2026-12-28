@@ -10,26 +10,17 @@ use holo_engine::runtime::RootHandle;
 use holo_state::RootRecord;
 
 use super::Ctx;
-use crate::providers;
+use crate::{config::Config, lock, platform, providers};
 
 /// How often the daemon re-reads the root list, so `add-root` / `remove-root`
 /// take effect without restarting it.
-const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+pub const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 /// Back-off before retrying a root that failed to start.
 const RETRY_FAILED: Duration = Duration::from_secs(60);
 
-/// Holds an exclusive handle so only one daemon runs per user.
+/// Only one daemon runs per user.
 fn single_instance(ctx: &Ctx) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(&ctx.paths.data)?;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(0);
-    }
-    o.open(ctx.paths.lock())
-        .context("another `holo run` is already running")
+    lock::acquire(&ctx.paths.lock()).context("another `holo run` is already running")
 }
 
 /// The lock, first stopping the running daemon if `holo service start --replace` asked
@@ -39,7 +30,7 @@ async fn acquire(ctx: &Ctx) -> anyhow::Result<std::fs::File> {
     let takeover = ctx.paths.takeover();
     let mut lock = single_instance(ctx);
     if lock.is_err() && takeover.exists() {
-        let signal = super::service::signal_stop()?;
+        let signal = super::service::signal_stop(ctx)?;
         tracing::info!(?signal, "replacing the running daemon");
         let deadline = Instant::now() + super::service::STOP_TIMEOUT;
         while lock.is_err() && Instant::now() < deadline {
@@ -57,6 +48,17 @@ async fn acquire(ctx: &Ctx) -> anyhow::Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Accounts of a service configured after this process started must work too. The other
+/// settings stay what the engine was started with.
+fn provider_config(ctx: &Ctx) -> anyhow::Result<Config> {
+    let now = Config::load(&ctx.paths)?;
+    Ok(Config {
+        onedrive: now.onedrive,
+        gdrive: now.gdrive,
+        ..ctx.cfg.clone()
+    })
+}
+
 struct Daemon<'a> {
     ctx: &'a Ctx,
     engine_cfg: holo_engine::EngineConfig,
@@ -67,6 +69,33 @@ struct Daemon<'a> {
 }
 
 impl Daemon<'_> {
+    /// Keep the roots running; returns only if that can't even begin. Safe to drop at any
+    /// point: what was started by then is in `running`.
+    async fn serve(&mut self) -> anyhow::Result<()> {
+        self.reconcile().await?;
+        if self.running.is_empty() {
+            tracing::warn!("no sync root running yet; waiting for `holo add-root`");
+        }
+        // Windows, no SESSIONNAME: started by the --always task, outside any logon session.
+        let session = std::env::var("SESSIONNAME").ok();
+        tracing::info!(
+            roots = self.running.len(),
+            session,
+            "holo is running; press Ctrl+C to stop"
+        );
+        let mut tick = tokio::time::interval(RELOAD_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.running
+                .values_mut()
+                .for_each(RootHandle::keep_connected);
+            if let Err(e) = self.reconcile().await {
+                tracing::warn!(error = %format!("{e:#}"), "reloading sync roots failed");
+            }
+        }
+    }
+
     /// Start enabled roots that aren't running; stop the ones removed or disabled.
     async fn reconcile(&mut self) -> anyhow::Result<()> {
         let wanted: HashMap<String, RootRecord> = self
@@ -125,30 +154,29 @@ impl Daemon<'_> {
             Some(p) => p.clone(),
             None => {
                 let account = self.ctx.account(Some(&root.account_id))?;
-                let p = providers::for_account(&self.ctx.cfg, &self.ctx.paths, &account).await?;
+                let cfg = provider_config(self.ctx)?;
+                let p = providers::for_account(&cfg, &self.ctx.paths, &account).await?;
                 self.providers.insert(root.account_id.clone(), p.clone());
                 p
             }
         };
+        let backend = platform::backend(self.ctx, &root);
         holo_engine::runtime::start_root(
             root,
             provider,
             self.ctx.state.clone(),
-            local_tree(),
+            backend,
             self.engine_cfg.clone(),
-            holo_engine::runtime::StartOptions {
-                connect_cloud_filter: cfg!(windows),
-                load: self.load.clone(),
-            },
+            self.load.clone(),
         )
         .await
     }
 }
 
-pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
-    let _lock = acquire(ctx).await?;
-    // Before the roots start, which can take a while: a stop meanwhile isn't missed.
-    let stop = super::service::StopEvent::create();
+/// Until told to stop. `lock` keeps other daemons out: release it only once the runtime
+/// has shut down, since work on blocking threads outlives this function.
+pub async fn run(ctx: &Ctx, lock: &mut Option<std::fs::File>) -> anyhow::Result<()> {
+    *lock = Some(acquire(ctx).await?);
     let mut d = Daemon {
         ctx,
         engine_cfg: ctx.cfg.engine(&ctx.paths),
@@ -157,46 +185,42 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
         running: HashMap::new(),
         failed: HashMap::new(),
     };
-    d.reconcile().await?;
-    if d.running.is_empty() {
-        tracing::warn!("no sync root running yet; waiting for `holo add-root`");
-    }
-    // No SESSIONNAME: started by the --always task, outside any logon session.
-    let session = std::env::var("SESSIONNAME").unwrap_or_else(|_| "none (background)".into());
-    tracing::info!(
-        roots = d.running.len(),
-        %session,
-        "holo is running; press Ctrl+C to stop"
-    );
-
-    let mut tick = tokio::time::interval(RELOAD_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let stop = stop.requested();
-    tokio::pin!(stop);
-    loop {
-        tokio::select! {
-            r = tokio::signal::ctrl_c() => { r?; break; }
-            () = &mut stop => { tracing::info!("stop requested by `holo service stop`"); break; }
-            _ = tick.tick() => {
-                if let Err(e) = d.reconcile().await {
-                    tracing::warn!(error = %format!("{e:#}"), "reloading sync roots failed");
-                }
-            }
-        }
-    }
+    let stop = super::service::StopEvent::create();
+    // Starting roots can take minutes without a network: a stop doesn't wait for that.
+    let result = tokio::select! {
+        r = tokio::signal::ctrl_c() => r.map_err(Into::into),
+        () = stop.requested() => { tracing::info!("asked to stop"); Ok(()) }
+        r = d.serve() => r,
+    };
     tracing::info!("stopping…");
     for (_, h) in d.running.drain() {
         h.shutdown().await;
     }
-    Ok(())
+    result
 }
 
-#[cfg(windows)]
-fn local_tree() -> Arc<dyn holo_engine::LocalTree> {
-    Arc::new(holo_engine::local_tree::CfLocalTree)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
 
-#[cfg(not(windows))]
-fn local_tree() -> Arc<dyn holo_engine::LocalTree> {
-    unimplemented!("holo only runs on Windows")
+    #[test]
+    fn credentials_added_later_are_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = || Paths {
+            config_file: dir.path().join("config.toml"),
+            data: dir.path().join("data"),
+        };
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        let ctx = Ctx::new(Config::load(&paths()).unwrap(), paths()).unwrap();
+        assert!(provider_config(&ctx).unwrap().gdrive.client_id.is_empty());
+
+        let mut edited = ctx.cfg.clone();
+        edited.gdrive.client_id = "id".into();
+        edited.sync.concurrency_max = 3;
+        edited.save(&ctx.paths).unwrap();
+        let cfg = provider_config(&ctx).unwrap();
+        assert_eq!(cfg.gdrive.client_id, "id");
+        assert_eq!(cfg.sync, ctx.cfg.sync);
+    }
 }

@@ -7,13 +7,12 @@ mod upload;
 use std::{ops::Range, sync::Arc};
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use holo_auth::{OAuthConfig, TokenManager};
 use holo_core::{
     AccountInfo, ByteStream, Capabilities, ChangeBatch, ChangeCursor, CloudProvider, HashAlgo,
     ProviderError, ProviderKind, ProviderResult, RemoteItem, RemoteItemId, UploadRequest,
 };
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde_json::json;
 
 use crate::{
@@ -79,6 +78,12 @@ pub(crate) fn encode_segment(name: &str) -> String {
         .replace('+', "%20")
 }
 
+/// OneDrive has Windows' naming rules; macOS and Linux files may break them.
+pub(crate) fn check_name(name: &str) -> ProviderResult<()> {
+    holo_core::naming::validate_name(name)
+        .map_err(|e| ProviderError::InvalidName(format!("'{name}' {e}")))
+}
+
 #[async_trait]
 impl CloudProvider for OneDriveProvider {
     fn kind(&self) -> ProviderKind {
@@ -86,7 +91,7 @@ impl CloudProvider for OneDriveProvider {
     }
 
     fn throttle_count(&self) -> u64 {
-        self.graph.throttle_count()
+        self.graph.api.throttle_count()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -96,6 +101,7 @@ impl CloudProvider for OneDriveProvider {
             // Graph only supports delta on non-root folders for personal drives.
             scoped_changes: !self.is_business(),
             allows_duplicate_names: false,
+            lists_subtree: !self.is_business(),
         }
     }
 
@@ -133,6 +139,18 @@ impl CloudProvider for OneDriveProvider {
             .graph
             .get_json(&format!(
                 "{GRAPH}/me/drive/items/{id}?$select={ITEM_SELECT}"
+            ))
+            .await?;
+        item.into_remote()
+            .ok_or_else(|| ProviderError::Other("unsupported item type".into()))
+    }
+
+    async fn child(&self, parent: &RemoteItemId, name: &str) -> ProviderResult<RemoteItem> {
+        let item: DriveItem = self
+            .graph
+            .get_json(&format!(
+                "{GRAPH}/me/drive/items/{parent}:/{}?$select={ITEM_SELECT}",
+                encode_segment(name)
             ))
             .await?;
         item.into_remote()
@@ -188,44 +206,14 @@ impl CloudProvider for OneDriveProvider {
         // Range header survives and the CDN serves the bytes directly.
         let location = self
             .graph
+            .api
             .redirect_location(&format!("{GRAPH}/me/drive/items/{id}/content"))
             .await?;
-        let resp = self
-            .graph
-            .download(&location, |rb| match &range {
-                Some(r) if r.end > r.start => {
-                    rb.header("Range", format!("bytes={}-{}", r.start, r.end - 1))
-                }
-                _ => rb,
-            })
-            .await?;
-        // A 200 to a ranged request means the server ignored Range: drop the prefix so
-        // callers always receive bytes starting at `range.start`.
-        let mut skip = match &range {
-            Some(r) if resp.status() == StatusCode::OK && r.start > 0 => {
-                tracing::debug!("server ignored Range; skipping {} bytes", r.start);
-                r.start
-            }
-            _ => 0,
-        };
-        let stream = resp.bytes_stream().filter_map(move |r| {
-            let out = match r {
-                Err(e) => Some(Err(ProviderError::Network(e.to_string()))),
-                Ok(chunk) if skip >= chunk.len() as u64 => {
-                    skip -= chunk.len() as u64;
-                    None
-                }
-                Ok(chunk) => {
-                    let start = std::mem::take(&mut skip) as usize;
-                    Some(Ok(chunk.slice(start..)))
-                }
-            };
-            futures::future::ready(out)
-        });
-        Ok(Box::pin(stream))
+        self.graph.api.download(&location, false, range).await
     }
 
     async fn create_folder(&self, parent: &RemoteItemId, name: &str) -> ProviderResult<RemoteItem> {
+        check_name(name)?;
         let body =
             json!({ "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail" });
         let item: DriveItem = self
@@ -251,6 +239,7 @@ impl CloudProvider for OneDriveProvider {
         new_parent: &RemoteItemId,
         new_name: &str,
     ) -> ProviderResult<RemoteItem> {
+        check_name(new_name)?;
         let body = json!({ "parentReference": { "id": new_parent.as_str() }, "name": new_name });
         let item: DriveItem = self
             .graph

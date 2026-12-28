@@ -52,6 +52,9 @@ pub enum AuthError {
     Denied(String),
     #[error("token endpoint error: {0}")]
     TokenEndpoint(String),
+    /// The sign-in service can't answer right now.
+    #[error("sign-in service unavailable: {0}")]
+    Unavailable(String),
     #[error("refresh token rejected; log in again ({0})")]
     RefreshRejected(String),
     #[error("http: {0}")]
@@ -62,6 +65,14 @@ pub enum AuthError {
     Storage(String),
     #[error("timed out waiting for the browser redirect")]
     Timeout,
+}
+
+impl AuthError {
+    /// Whether the same request may well work later: the network's or the service's
+    /// fault, not the credentials'.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::Unavailable(_))
+    }
 }
 
 pub type AuthResult<T> = Result<T, AuthError>;
