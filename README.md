@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/HeyyCzer/holo-files/actions/workflows/ci.yml"><img src="https://github.com/HeyyCzer/holo-files/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/HeyyCzer/holo-files/releases/latest"><img src="https://img.shields.io/github/v/release/HeyyCzer/holo-files?include_prereleases" alt="Latest release"></a>
+  <a href="https://github.com/HeyyCzer/holo-files/releases/latest"><img src="https://img.shields.io/github/v/release/HeyyCzer/holo-files" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%20%7C%20Linux-0078d4" alt="Windows 10/11, macOS, Linux">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
 </p>
@@ -54,6 +54,10 @@ Grab the latest build from [**Releases**](https://github.com/HeyyCzer/holo-files
 | `holo.exe` / `holo-ui.exe` | Bare executables (CLI / tray + status window). |
 | `holo-<version>-macos-arm64.tar.gz` | macOS on Apple silicon: the `holo` command. |
 | `holo-<version>-linux-x64.tar.gz` | Linux x86-64 (glibc 2.35 or later, OpenSSL 3): the `holo` command. |
+
+Versions like `v0.2.0-beta.1`, marked *Pre-release* in
+[all releases](https://github.com/HeyyCzer/holo-files/releases), are betas: newer, less tested.
+To keep getting them, see [the beta channel](#updates).
 
 On macOS and Linux, unpack it and put `holo` somewhere in your PATH, e.g. `~/.local/bin`. The
 macOS binary isn't notarized; if macOS refuses to run it, `xattr -d com.apple.quarantine holo`.
@@ -199,26 +203,43 @@ The tooltip shows running uploads and queue size.
 - **Right-click menu:** open folder, pause/resume, start/stop the daemon, logs, updates.
 - *Start with Windows* (in the window) adds the tray icon to `HKCU\…\Run`.
 
-**Updates.** The tray checks GitHub's latest release a minute after it starts, then every
+The UI only reads the same database as `holo status` and never syncs anything itself. Closing
+the window or quitting the tray does not stop the daemon. The window is a separate process that
+exists only while open; the tray icon alone uses ~17 MB.
+
+#### Updates
+
+The tray checks GitHub for a newer release a minute after it starts, then every
 `check_interval_hours`. For the installed version, it downloads `holo-setup-<version>.exe`,
 checks its SHA-256 against the release's `SHA256SUMS.txt`, and installs it as soon as nothing is
-syncing (or, in `notify` mode, offers *Install update vX.Y.Z* in the menu). Installing runs the installer silently: it stops the daemon and the tray, replaces
-the binaries and starts both again. If that fails, the tray comes back on the old version, says so
-in its menu and doesn't retry that version by itself; the installer's log is
-`logs\update-v<version>.log`, next to the daemon's `holo.<date>.log` and the tray and window's
-`holo-ui.<date>.log` (errors and panics included). Portable copies only get a link to the release page.
+syncing (or, in `notify` mode, offers *Install update vX.Y.Z* in the menu). Installing runs the
+installer silently: it stops the daemon and the tray, replaces the binaries and starts both again.
+If that fails, the tray comes back on the old version, says so in its menu and doesn't retry that
+version by itself; the installer's log is `logs\update-v<version>.log`, next to the daemon's
+`holo.<date>.log` and the tray and window's `holo-ui.<date>.log` (errors and panics included).
+Portable copies only get a link to the release page.
 
 ```toml
 [update]
 mode = "auto"              # "auto" (default, install when nothing is syncing), "notify" or "off"
+channel = "beta"           # "stable" or "beta"
 check_interval_hours = 24
 ```
 
-With `"off"`, the menu item still checks on demand.
+With `"off"`, the menu item still checks on demand. The mode and the channel are also in the
+window's settings. Changes apply as soon as they are saved.
 
-The UI only reads the same database as `holo status` and never syncs anything itself. Closing
-the window or quitting the tray does not stop the daemon. The window is a separate process that
-exists only while open; the tray icon alone uses ~17 MB.
+There are two channels:
+
+- **stable** follows GitHub's latest release, which never is a pre-release.
+- **beta** follows the newest version of all. It gets the betas and, when it is out, the final
+  release.
+
+Until you pick one, a beta follows *beta* and any other version *stable*, so installing a beta by
+hand gets you the next ones up to the final release. Going back to *stable* doesn't downgrade: a
+beta stays until a newer stable version is out.
+
+The macOS and Linux command line doesn't update itself; download the new version from the releases.
 
 ### Dry run (`holo plan`)
 
@@ -368,9 +389,15 @@ which triggers the release:
 cargo run -q -p xtask -- bump patch            # 0.1.0 -> 0.1.1 (commit + tag, local)
 cargo run -q -p xtask -- bump minor --push     # 0.1.0 -> 0.2.0 and publish
 cargo run -q -p xtask -- bump major            # 0.1.0 -> 1.0.0
+cargo run -q -p xtask -- bump beta --push      # 0.1.0 -> 0.1.1-beta.0 -> 0.1.1-beta.1 ...
+cargo run -q -p xtask -- bump beta-minor       # 0.1.0 -> 0.2.0-beta.0 (or beta-major)
+cargo run -q -p xtask -- bump patch --push     # 0.1.1-beta.1 -> 0.1.1, the final release
 ```
 
-It refuses to run with a dirty working tree or if the tag already exists.
+A beta is published as a GitHub **pre-release**, for the *beta* [update channel](#updates) only.
+The notes of a stable release cover everything since the previous stable one.
+
+`bump` refuses to run with a dirty working tree or if the tag already exists.
 
 Running the workflow manually only builds the artifacts (downloadable from the run).
 
