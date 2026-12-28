@@ -3,14 +3,13 @@ use holo_core::ProviderKind;
 use holo_state::AccountRecord;
 
 use super::{Ctx, human_bytes};
-use crate::providers;
+use crate::{platform, providers};
 
 fn open_browser(url: &str) {
     eprintln!("Opening the browser to sign in. If nothing happens, open:\n  {url}\n");
-    #[cfg(windows)]
-    let _ = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
+    if let Err(e) = platform::open_browser(url) {
+        tracing::debug!(error = %e, "no browser opened");
+    }
 }
 
 /// Stable local id: `<provider>-<first 12 alphanumerics of the remote id>`.
@@ -26,6 +25,16 @@ fn account_id(kind: ProviderKind, remote_id: &str) -> String {
 pub async fn login(ctx: &Ctx, kind: ProviderKind) -> anyhow::Result<()> {
     let oauth = providers::oauth_config(&ctx.cfg, kind)?;
     let tokens = holo_auth::interactive_login(&oauth, &providers::http(), open_browser).await?;
+    if kind == ProviderKind::GoogleDrive
+        && let Some(granted) = &tokens.scope
+        && !oauth
+            .scopes
+            .iter()
+            .all(|s| granted.split(' ').any(|g| g == s))
+    {
+        // Google lets the user untick it on the consent page.
+        anyhow::bail!("access to Google Drive wasn't granted; sign in again and allow it");
+    }
 
     // Stage tokens under a temporary key to ask the provider who we are.
     let staging = providers::token_manager(&ctx.cfg, &ctx.paths, kind, "login-staging")?;

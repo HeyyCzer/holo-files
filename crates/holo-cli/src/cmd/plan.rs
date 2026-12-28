@@ -1,16 +1,16 @@
 //! `holo plan`: dry run. Lists what a sync would do, changes nothing.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context as _, bail};
 use holo_core::{ChangeCursor, ignore_rules::IgnoreRules};
 use holo_engine::{
     preview::{Direction, PreviewInput, Report, preview},
-    remote::fetch_changes_with,
+    remote::{expand_new_folders, fetch_changes_with},
 };
 
 use super::{Ctx, human_bytes};
-use crate::providers;
+use crate::{platform, providers};
 
 pub struct PlanArgs<'a> {
     pub target: &'a str,
@@ -43,7 +43,7 @@ pub async fn plan(ctx: &Ctx, a: PlanArgs<'_>) -> anyhow::Result<()> {
     let engine_cfg = ctx.cfg.engine(&ctx.paths);
 
     // Either an existing root, or a prospective one (`--remote`) before `add-root`.
-    let (local, account, remote_root, known, cursor, title) = match a.remote {
+    let (local, tree, account, remote_root, known, cursor, title) = match a.remote {
         Some(remote) => {
             if ctx.root(a.target).is_ok() {
                 bail!(
@@ -58,7 +58,8 @@ pub async fn plan(ctx: &Ctx, a: PlanArgs<'_>) -> anyhow::Result<()> {
                 local.display(),
                 account.id
             );
-            (local, account, None, HashMap::new(), None, title)
+            let tree = platform::plain_tree(ctx, &local);
+            (local, tree, account, None, HashMap::new(), None, title)
         }
         None => {
             let root = ctx.root(a.target)?;
@@ -78,8 +79,10 @@ pub async fn plan(ctx: &Ctx, a: PlanArgs<'_>) -> anyhow::Result<()> {
                 "{}  ↔  {}:{}",
                 root.local_path, account.id, root.remote_path
             );
+            let tree = platform::backend(ctx, &root).tree();
             (
                 root.local_path.clone().into(),
+                tree,
                 account,
                 Some(root.remote_root_id),
                 known,
@@ -106,7 +109,7 @@ pub async fn plan(ctx: &Ctx, a: PlanArgs<'_>) -> anyhow::Result<()> {
     };
 
     let started = std::time::Instant::now();
-    let fetched = fetch_changes_with(provider.as_ref(), &remote_root, cursor, a.sample, |l| {
+    let mut fetched = fetch_changes_with(provider.as_ref(), &remote_root, cursor, a.sample, |l| {
         let secs = started.elapsed().as_secs_f64().max(0.1);
         eprint!(
             "\rListing cloud… {} items, {} pages, {:.0} items/s   ",
@@ -125,11 +128,18 @@ pub async fn plan(ctx: &Ctx, a: PlanArgs<'_>) -> anyhow::Result<()> {
     }
     let ignore = IgnoreRules::load_tree(&local, engine_cfg.use_default_ignores, &engine_cfg.ignore)
         .map_err(|e| anyhow::anyhow!("invalid ignore rules: {e}"))?;
+    expand_new_folders(
+        provider.as_ref(),
+        &remote_root,
+        &known,
+        &ignore,
+        &mut fetched,
+    )
+    .await?;
     if !a.no_hash {
         eprintln!("Comparing local files (same-name files are hashed; nothing is downloaded)…");
     }
 
-    let tree = local_tree();
     let (hash, threshold) = (!a.no_hash, engine_cfg.mass_delete_threshold);
     let local2 = local.clone();
     let report: Report = tokio::task::spawn_blocking(move || {
@@ -245,14 +255,4 @@ fn print_report(title: &str, r: &Report, limit: usize, no_hash: bool) {
         );
     }
     println!("\n  Dry run: nothing was changed.");
-}
-
-#[cfg(windows)]
-fn local_tree() -> Arc<dyn holo_engine::LocalTree> {
-    Arc::new(holo_engine::local_tree::CfLocalTree)
-}
-
-#[cfg(not(windows))]
-fn local_tree() -> Arc<dyn holo_engine::LocalTree> {
-    unimplemented!("holo only runs on Windows")
 }

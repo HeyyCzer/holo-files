@@ -1,4 +1,4 @@
-//! User configuration (`%APPDATA%\holo\config.toml`) and on-disk locations.
+//! User configuration (`config.toml`; `holo config` tells where) and on-disk locations.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -27,6 +27,8 @@ pub struct OneDriveConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GoogleDriveConfig {
+    /// OAuth client of type "Desktop app". Google also wants its secret, which for such
+    /// clients isn't one.
     pub client_id: String,
     pub client_secret: Option<String>,
 }
@@ -161,8 +163,9 @@ client_id = ""
 # tenant = "common"
 
 [gdrive]
-# Google Drive support is not implemented yet.
+# OAuth client of type "Desktop app" from your Google Cloud project (see README).
 client_id = ""
+# client_secret = ""
 
 [sync]
 poll_interval_secs = 30
@@ -246,6 +249,9 @@ impl Config {
         };
         if let Some(b) = &s.blocked_hydration_processes {
             e.blocked_hydration_processes = b.clone();
+        }
+        if let Some(name) = crate::platform::machine_name() {
+            e.machine_name = name;
         }
         e
     }

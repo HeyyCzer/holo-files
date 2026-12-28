@@ -20,7 +20,7 @@ holo-auth.workspace = true
 holo-state.workspace = true
 holo-onedrive.workspace = true
 holo-gdrive.workspace = true
-holo-cfapi.workspace = true
+holo-local.workspace = true
 holo-engine.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -38,7 +38,15 @@ chrono.workspace = true
 uuid.workspace = true
 crossterm.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+holo-mirror.workspace = true
+rustix = { workspace = true, features = ["system"] }
+
 [target.'cfg(windows)'.dependencies]
+holo-cfapi.workspace = true
 windows = { workspace = true, features = ["Win32_System_Com", "Win32_System_Console", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant"] }
 
 [lints]
