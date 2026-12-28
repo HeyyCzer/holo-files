@@ -2,7 +2,8 @@
 //! (ou `cargo run -q -p xtask -- <tarefa>`):
 //!
 //! - `installer [-NoBuild]`: gera o instalador ([`installer`]);
-//! - `bump <patch|minor|major> [--push]`: nova versão + tag ([`bump`]).
+//! - `bump <patch|minor|major|beta|beta-minor|beta-major> [--push]`: nova versão + tag
+//!   ([`bump`]).
 
 mod bump;
 mod cmd;
@@ -10,8 +11,7 @@ mod installer;
 
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "uso: cargo xtask installer [-NoBuild]\n     cargo xtask bump <patch|minor|major> [--push]";
+const USAGE: &str = "uso: cargo xtask installer [-NoBuild]\n     cargo xtask bump <patch|minor|major|beta|beta-minor|beta-major> [--push]";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
