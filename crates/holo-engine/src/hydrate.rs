@@ -9,8 +9,8 @@ use std::{
 
 use chrono::Utc;
 use futures::StreamExt;
-use holo_cfapi::{CallbackHandler, HydrateError, HydrationRequest, HydrationSink, LocalEvent};
 use holo_core::{ProviderError, RemoteItemId};
+use holo_local::{CallbackHandler, HydrateError, HydrationRequest, HydrationSink, LocalEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::context::RootContext;

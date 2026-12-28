@@ -8,10 +8,9 @@ use cloud_filter::{
     utility::WriteAt,
 };
 
-use crate::{
-    CallbackHandler, HydrateError, HydrationRequest, HydrationSink, LocalEvent,
-    aligned::{AlignedWriter, align_range},
-};
+use holo_local::{CallbackHandler, HydrateError, HydrationRequest, HydrationSink, LocalEvent};
+
+use crate::aligned::{AlignedWriter, align_range};
 
 /// Transfer chunk size handed to `CfExecute` (multiple of 4 KiB).
 const TRANSFER_CHUNK: usize = 1 << 20;
@@ -67,7 +66,7 @@ impl SyncFilter for Bridge {
         let path = request.path();
         if let Err(e) = self.handler.hydrate(req, &mut sink) {
             tracing::warn!(path = %path.display(), error = %e, "hydration failed");
-            return Err(e.into());
+            return Err(error_kind(e));
         }
         sink.0.finish().map(|_| ()).map_err(|e| {
             tracing::warn!(path = %path.display(), error = %e, "hydration incomplete");
@@ -137,12 +136,10 @@ impl SyncFilter for Bridge {
     }
 }
 
-impl From<HydrateError> for CloudErrorKind {
-    fn from(e: HydrateError) -> Self {
-        match e {
-            HydrateError::Offline(_) => CloudErrorKind::NetworkUnavailable,
-            HydrateError::Refused(_) => CloudErrorKind::AccessDenied,
-            _ => CloudErrorKind::Unsuccessful,
-        }
+fn error_kind(e: HydrateError) -> CloudErrorKind {
+    match e {
+        HydrateError::Offline(_) => CloudErrorKind::NetworkUnavailable,
+        HydrateError::Refused(_) => CloudErrorKind::AccessDenied,
+        _ => CloudErrorKind::Unsuccessful,
     }
 }

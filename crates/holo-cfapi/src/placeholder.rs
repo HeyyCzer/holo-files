@@ -18,7 +18,7 @@ use cloud_filter::{
 };
 use nt_time::FileTime;
 
-use crate::{LocalState, PinState, PlaceholderSpec, PlaceholderState};
+use holo_local::{LocalState, PinState, PlaceholderSpec, PlaceholderState};
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -109,6 +109,7 @@ pub fn state(path: &Path) -> io::Result<Option<LocalState>> {
             in_sync: i.is_in_sync(),
             pin: map_pin(i.pin_state()),
             partial: !is_dir && (not_local || (i.on_disk_data_size().max(0) as u64) < size),
+            outdated: false,
             identity: i.blob().to_vec(),
         }
     });

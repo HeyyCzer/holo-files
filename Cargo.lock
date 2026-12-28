@@ -1750,8 +1750,9 @@ dependencies = [
  "chrono",
  "cloud-filter",
  "holo-core",
+ "holo-local",
  "nt-time",
- "thiserror 2.0.21",
+ "tempfile",
  "tracing",
  "windows",
 ]
@@ -1810,8 +1811,8 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "holo-cfapi",
  "holo-core",
+ "holo-local",
  "holo-state",
  "serde",
  "serde_json",
@@ -1854,6 +1855,15 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "holo-local"
+version = "0.1.7"
+dependencies = [
+ "chrono",
+ "holo-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

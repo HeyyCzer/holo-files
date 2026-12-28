@@ -9,16 +9,15 @@ use std::{
     path::Path,
 };
 
-use holo_cfapi::PinState;
 use holo_core::{RelPath, RemoteItem, RemoteItemId, ignore_rules::IgnoreRules};
+use holo_local::{LocalTree, PinState};
 use holo_state::ItemRecord;
 use serde::Serialize;
 
 use crate::{
-    LocalTree,
     decide::{
         ContentOutcome, CreateOutcome, DeleteOutcome, decide_content, decide_create,
-        decide_delete_file, identity,
+        decide_delete_file, identity, was_moved,
     },
     plan::{RemoteAction, plan},
 };
@@ -42,11 +41,14 @@ pub enum Direction {
 pub enum Kind {
     /// New remote file/folder → dehydrated placeholder (downloads only when opened).
     Placeholder,
-    /// Pinned file changed remotely → downloaded again now.
+    /// New remote file/folder, in a mirror → downloaded now.
+    Download,
+    /// File kept on disk (pinned, or any in a mirror) changed remotely → downloaded
+    /// again now.
     Redownload,
     /// Unchanged local copy of a remotely changed file → local bytes dropped.
     Refresh,
-    /// Pinned but not local → downloaded now.
+    /// Kept on disk but not there yet → downloaded now.
     Hydrate,
     /// Same name on both sides, identical content → linked, no transfer.
     Link,
@@ -56,6 +58,8 @@ pub enum Kind {
     Unverified,
     /// Remote moved/renamed → local move.
     MoveLocal,
+    /// Moved/renamed locally while holo was off → moved remotely.
+    MoveRemote,
     /// New local file → uploaded.
     Upload,
     /// Local edit of a synced file → uploaded over the remote version.
@@ -82,9 +86,9 @@ impl Kind {
     pub fn direction(self) -> Direction {
         use Kind::*;
         match self {
-            Redownload | Hydrate => Direction::Down,
-            Upload | UploadReplace | CreateRemoteFolder | KeepAndReupload | DeleteRemote
-            | DeleteRemoteHeld => Direction::Up,
+            Download | Redownload | Hydrate => Direction::Down,
+            MoveRemote | Upload | UploadReplace | CreateRemoteFolder | KeepAndReupload
+            | DeleteRemote | DeleteRemoteHeld => Direction::Up,
             Conflict => Direction::Both,
             Placeholder | Refresh | Link | MergeFolder | Unverified | MoveLocal | DeleteLocal
             | TrashLocal | Dehydrate => Direction::None,
@@ -95,13 +99,15 @@ impl Kind {
         use Kind::*;
         match self {
             Placeholder => "new in cloud → placeholder (downloads on open)",
-            Redownload => "changed in cloud, pinned → download now",
+            Download => "new in cloud → download now",
+            Redownload => "changed in cloud → download again now",
             Refresh => "changed in cloud → local copy dropped, fetched on open",
-            Hydrate => "pinned → download now",
+            Hydrate => "not on disk yet → download now",
             Link => "identical on both sides → link, no transfer",
             MergeFolder => "folder on both sides → merge",
             Unverified => "same name on both sides, not compared (link or conflict)",
             MoveLocal => "moved/renamed in cloud → move locally",
+            MoveRemote => "moved/renamed locally → move in cloud",
             Upload => "new local file → upload",
             UploadReplace => "edited locally → upload new version",
             CreateRemoteFolder => "new local folder → create in cloud",
@@ -119,7 +125,8 @@ impl Kind {
     pub fn transfers(self) -> bool {
         matches!(
             self,
-            Kind::Redownload
+            Kind::Download
+                | Kind::Redownload
                 | Kind::Hydrate
                 | Kind::Upload
                 | Kind::UploadReplace
@@ -187,7 +194,7 @@ impl Report {
         let (mut down, mut up) = (0, 0);
         for e in self.entries.iter().filter(|e| e.kind.transfers()) {
             match e.kind {
-                Kind::Redownload | Kind::Hydrate => down += e.bytes,
+                Kind::Download | Kind::Redownload | Kind::Hydrate => down += e.bytes,
                 _ => up += e.bytes,
             }
         }
@@ -248,6 +255,11 @@ pub fn preview(inp: &PreviewInput<'_>) -> io::Result<Report> {
         remote_changes: inp.changes.len(),
         ..Default::default()
     };
+    let new_item = if inp.tree.on_demand() {
+        Kind::Placeholder
+    } else {
+        Kind::Download
+    };
     // Paths decided by the remote side; the local scan must not count them twice.
     let mut covered: HashSet<String> = HashSet::new();
     let mut covered_trees: Vec<RelPath> = Vec::new();
@@ -269,7 +281,7 @@ pub fn preview(inp: &PreviewInput<'_>) -> io::Result<Report> {
                 })?;
                 let (kind, bytes) = match outcome {
                     CreateOutcome::Placeholder | CreateOutcome::ReplaceStale => {
-                        (Kind::Placeholder, item.size)
+                        (new_item, item.size)
                     }
                     CreateOutcome::AlreadyLinked => continue,
                     CreateOutcome::MergeFolder => (Kind::MergeFolder, 0),
@@ -299,8 +311,16 @@ pub fn preview(inp: &PreviewInput<'_>) -> io::Result<Report> {
                 if *content && !item.is_dir() {
                     // The move hasn't happened yet: the file is still at `from`.
                     let st = inp.tree.state(&local(from))?;
-                    let (kind, bytes) = match decide_content(st.as_ref()) {
-                        ContentOutcome::Recreate => (Kind::Placeholder, item.size),
+                    let outcome = decide_content(st.as_ref(), item, |algo| {
+                        if inp.hash {
+                            inp.tree.hash(&local(from), algo)
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+                    let (kind, bytes) = match outcome {
+                        ContentOutcome::Recreate => (new_item, item.size),
+                        ContentOutcome::LinkIdentical => (Kind::Link, item.size),
                         ContentOutcome::Refresh { pinned: true } => (Kind::Redownload, item.size),
                         ContentOutcome::Refresh { pinned: false } => (Kind::Refresh, item.size),
                         ContentOutcome::Conflict => {
@@ -321,7 +341,9 @@ pub fn preview(inp: &PreviewInput<'_>) -> io::Result<Report> {
         }
     }
 
-    scan_local(inp, &mut report, &covered, &covered_trees)?;
+    let moved = scan_local(inp, &mut report, &covered, &covered_trees, &touched_ids)?;
+    // A moved item isn't missing, nor is what a moved folder brought along.
+    touched_ids.extend(moved);
     missing_locally(inp, &mut report, &touched_ids, &covered_trees)?;
 
     report
@@ -351,17 +373,36 @@ fn preview_delete(inp: &PreviewInput<'_>, report: &mut Report, rel: &RelPath) ->
     Ok(())
 }
 
-/// Local changes the remote side doesn't already account for.
+/// Whether there is something in a folder, but nothing that is synced: mirrors keep those
+/// to themselves.
+fn only_ignored(inp: &PreviewInput<'_>, dir: &RelPath) -> io::Result<bool> {
+    let names = inp.tree.read_dir(&dir.to_local(inp.local_root))?;
+    for name in &names {
+        let rel = dir.join(name);
+        if let Some(st) = inp.tree.state(&rel.to_local(inp.local_root))?
+            && !inp.ignore.is_ignored(&rel, st.is_dir)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!names.is_empty())
+}
+
+/// Local changes the remote side doesn't already account for. Returns the known items
+/// that turned up.
 fn scan_local(
     inp: &PreviewInput<'_>,
     report: &mut Report,
     covered: &HashSet<String>,
     covered_trees: &[RelPath],
-) -> io::Result<()> {
+    touched: &HashSet<RemoteItemId>,
+) -> io::Result<HashSet<RemoteItemId>> {
+    let mut seen = HashSet::new();
     let by_path: HashMap<String, &ItemRecord> =
         inp.known.values().map(|r| (r.rel_path.key(), r)).collect();
-    let mut stack = vec![RelPath::root()];
-    while let Some(dir) = stack.pop() {
+    // Each folder with the path its contents are recorded under.
+    let mut stack = vec![(RelPath::root(), RelPath::root())];
+    while let Some((dir, recorded_dir)) = stack.pop() {
         let dir_path = dir.to_local(inp.local_root);
         if inp.tree.state(&dir_path)?.is_none() {
             continue;
@@ -377,14 +418,28 @@ fn scan_local(
             if inp.ignore.is_ignored(&rel, st.is_dir) {
                 continue;
             }
+            let mut recorded = recorded_dir.join(&name);
+            if let Some(id) = identity(&st)
+                && let Some(item) = inp.known.get(&id)
+            {
+                if item.rel_path != recorded {
+                    recorded = item.rel_path.clone();
+                    if !touched.contains(&id) && was_moved(inp.tree, inp.local_root, item, &rel)? {
+                        let from = Some(item.rel_path.clone());
+                        report.push(Kind::MoveRemote, rel.clone(), from, item.is_dir, 0);
+                    }
+                }
+                seen.insert(id);
+            }
             if st.is_dir {
                 if st.needs_upload()
                     && !covered.contains(&rel.key())
                     && !by_path.get(&rel.key()).is_some_and(|r| r.is_dir)
+                    && (inp.tree.on_demand() || !only_ignored(inp, &rel)?)
                 {
                     report.push(Kind::CreateRemoteFolder, rel.clone(), None, true, 0);
                 }
-                stack.push(rel);
+                stack.push((rel, recorded));
                 continue;
             }
             if covered.contains(&rel.key()) {
@@ -425,7 +480,7 @@ fn scan_local(
             }
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
 /// Known items that vanished locally while holo wasn't running.

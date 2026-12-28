@@ -1,19 +1,22 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, atomic::AtomicU32},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicBool, AtomicU32},
+    },
     time::{Duration, Instant},
 };
 
-use holo_cfapi::LocalEvent;
 use holo_core::{
     CloudProvider, RelPath, RemoteItemId,
     ignore_rules::{IGNORE_FILE, IgnoreRules},
 };
+use holo_local::{LocalEvent, LocalTree};
 use holo_state::{NewActivity, RootRecord, StateStore};
 use tokio::sync::{Notify, mpsc};
 
-use crate::{EngineConfig, LocalTree, ops::LocalOp};
+use crate::{EngineConfig, ops::LocalOp, remote::Relist};
 
 /// Everything a root's tasks share.
 pub struct RootContext {
@@ -36,6 +39,18 @@ pub struct RootContext {
     /// Serializes remote folder creation so parallel ops don't race to create
     /// the same parent.
     pub dir_lock: tokio::sync::Mutex<()>,
+    /// Held while cloud changes or a finished download touch the tree, so neither sees
+    /// the other half done.
+    pub tree_lock: Mutex<()>,
+    /// The backend can't report changes any more (see `RootHandle::keep_connected`).
+    pub unwatched: AtomicBool,
+    /// The root is shutting down: leave what is left for next time.
+    pub stopping: AtomicBool,
+    /// How often each path's name was found taken by something in the cloud that we don't
+    /// know (see `ops::name_taken`).
+    pub name_conflicts: Mutex<HashMap<String, u32>>,
+    /// Folder and name of what is being uploaded.
+    pub uploading: Mutex<HashSet<(RemoteItemId, String)>>,
     /// How busy the PC is, for adaptive concurrency (`None`: unknown).
     pub load: Option<Arc<dyn crate::adaptive::LoadProbe>>,
 }
@@ -69,6 +84,10 @@ impl RootContext {
         is_paused(&self.state)
     }
 
+    pub fn lock_tree(&self) -> MutexGuard<'_, ()> {
+        self.tree_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Current ignore rules.
     pub fn ignore_rules(&self) -> Arc<IgnoreRules> {
         self.ignore
@@ -82,14 +101,22 @@ impl RootContext {
     }
 
     /// Re-read `<dir>/.holoignore` (blocking; may hydrate it) and, if the rules
-    /// changed, drop queued ops for paths that are now ignored.
+    /// changed, drop queued ops for paths that are now ignored and look for what no
+    /// longer is.
     pub fn reload_ignore_file(&self, dir: &RelPath) {
+        if self.load_ignore_file(dir) && self.note_ignore_rules() {
+            let _ = self.events.send(LocalEvent::Rescan);
+        }
+    }
+
+    /// Returns whether rules were (re)loaded.
+    fn load_ignore_file(&self, dir: &RelPath) -> bool {
         let file = self.local(&dir.join(IGNORE_FILE));
         let text = match self.tree.read_text(&file) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(file = %file.display(), error = %e, "can't read ignore file");
-                return;
+                return false;
             }
         };
         {
@@ -99,12 +126,12 @@ impl RootContext {
                 Some(t) => {
                     if let Err(e) = rules.set_file(dir, t) {
                         tracing::warn!(file = %file.display(), error = %e, "invalid ignore file; keeping the previous rules");
-                        return;
+                        return false;
                     }
                 }
                 None => {
                     if !rules.remove_file(dir) {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -112,6 +139,32 @@ impl RootContext {
         }
         tracing::info!(root = self.id(), file = %file.display(), removed = text.is_none(), "ignore rules reloaded");
         self.drop_ignored_ops();
+        true
+    }
+
+    /// Remember the current rules. If they are more lenient than the last ones, even those
+    /// of an earlier run, the cloud has to be listed again: its change feed won't repeat
+    /// what was skipped. Returns whether that is so.
+    fn note_ignore_rules(&self) -> bool {
+        let rules = self.ignore_rules();
+        let key = format!("ignore/{}", self.id());
+        let old = self.state.kv_get(&key).ok().flatten();
+        let old = old.and_then(|j| serde_json::from_str(&j).ok());
+        let now = rules.texts();
+        if old.as_ref() == Some(&now) {
+            return false;
+        }
+        let relaxed = old.is_some_and(|old| rules.relaxed_since(&old));
+        let noted = || -> anyhow::Result<()> {
+            if relaxed {
+                Relist::now(self)?;
+            }
+            Ok(self.state.kv_set(&key, &serde_json::to_string(&now)?)?)
+        };
+        if let Err(e) = noted() {
+            tracing::warn!(root = self.id(), error = %e, "ignore rules not recorded");
+        }
+        relaxed
     }
 
     /// Load every `.holoignore` the state store knows about (blocking). The root's
@@ -126,9 +179,10 @@ impl RootContext {
                 && let Some(dir) = item.rel_path.parent()
                 && !dir.is_root()
             {
-                self.reload_ignore_file(&dir);
+                self.load_ignore_file(&dir);
             }
         }
+        self.note_ignore_rules();
     }
 
     /// Forget journaled uploads/folder creations whose path is now ignored.
@@ -149,7 +203,7 @@ impl RootContext {
                         matches!(self.tree.state(&self.local(path)), Ok(Some(st)) if st.is_dir);
                     rules.is_ignored(path, is_dir)
                 }
-                LocalOp::Move { .. } | LocalOp::Delete { .. } => false,
+                LocalOp::Download { .. } | LocalOp::Move { .. } | LocalOp::Delete { .. } => false,
             };
             if ignored && self.state.complete_op(rec.id).is_ok() {
                 dropped += 1;

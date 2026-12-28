@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 holo-core.workspace = true
-thiserror.workspace = true
+holo-local.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 
@@ -19,6 +19,7 @@ nt-time.workspace = true
 windows.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 chrono.workspace = true
 
 [lints]

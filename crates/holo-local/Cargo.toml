@@ -1,0 +1,16 @@
+[package]
+name = "holo-local"
+description = "Contract between the sync engine and the local filesystem (types, LocalTree, LocalBackend)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+holo-core.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
