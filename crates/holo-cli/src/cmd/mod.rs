@@ -45,7 +45,7 @@ impl Ctx {
         if let Some(r) = self.state.root(key)? {
             return Ok(r);
         }
-        let p = std::path::absolute(key).unwrap_or_else(|_| key.into());
+        let p = crate::platform::resolve(key.as_ref()).unwrap_or_else(|_| key.into());
         self.state
             .root_by_local_path(&p.to_string_lossy())?
             .with_context(|| format!("no sync root '{key}' (see `holo roots`)"))
@@ -108,22 +108,7 @@ fn fmt_secs(s: u64) -> String {
     }
 }
 
-/// `holo run` holds the lock file exclusively while it runs.
+/// `holo run` holds the lock file while it runs.
 pub fn daemon_running(ctx: &Ctx) -> bool {
-    lock_held(&ctx.paths.lock())
-}
-
-/// Whether some process holds the daemon's lock file.
-pub fn lock_held(lock: &std::path::Path) -> bool {
-    if !lock.exists() {
-        return false;
-    }
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(0);
-    }
-    o.open(lock).is_err()
+    crate::lock::held(&ctx.paths.lock())
 }

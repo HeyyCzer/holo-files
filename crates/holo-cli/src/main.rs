@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{fs::File, path::PathBuf};
 
 use clap::{Parser, Subcommand};
 use holo_cli::{
@@ -11,7 +11,7 @@ use holo_core::ProviderKind;
 #[command(
     name = "holo",
     version,
-    about = "Fast OneDrive client with Files On-Demand"
+    about = "Fast OneDrive and Google Drive sync client"
 )]
 struct Cli {
     /// Verbose logging (`-v` debug, `-vv` trace).
@@ -27,6 +27,7 @@ enum Command {
     Config,
     /// Sign in to a cloud account (opens the browser).
     Login {
+        /// `onedrive` or `gdrive`.
         #[arg(long, default_value = "onedrive")]
         provider: ProviderKind,
     },
@@ -34,9 +35,9 @@ enum Command {
     Logout { account: String },
     /// List accounts with quota.
     Accounts,
-    /// Register a folder as a Files On-Demand sync root.
+    /// Keep a folder in sync with the cloud (on Windows, with files on demand).
     AddRoot {
-        /// Local folder (created if missing; must be on NTFS, not under %TEMP%).
+        /// Local folder (created if missing; on Windows: on NTFS, not under %TEMP%).
         local: PathBuf,
         /// Remote folder path, e.g. `/Documents`. Default: drive root.
         #[arg(long, default_value = "/")]
@@ -48,7 +49,7 @@ enum Command {
         #[arg(long)]
         create: bool,
     },
-    /// Unregister a sync root. Files that are only in the cloud disappear locally.
+    /// Stop syncing a folder. Files that are only in the cloud disappear locally.
     RemoveRoot {
         /// Local path or root id.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -105,18 +106,21 @@ enum Command {
         #[command(flatten)]
         stream: StreamArgs,
     },
-    /// Run `holo run` in the background at logon (per-user scheduled task, no window).
+    /// Run `holo run` in the background from logon on (scheduled task, launchd agent or
+    /// systemd user unit).
     Service {
         #[command(subcommand)]
         action: ServiceAction,
     },
-    /// Pause syncing (all roots). Files still open on demand.
+    /// Pause syncing (all roots). On Windows, files still open on demand.
     Pause,
     /// Resume syncing after `holo pause`.
     Resume,
     /// "Always keep on this device" for a file or folder.
+    #[cfg_attr(not(windows), command(hide = true))]
     Pin { path: PathBuf },
     /// "Free up space": keep only in the cloud.
+    #[cfg_attr(not(windows), command(hide = true))]
     Free { path: PathBuf },
 }
 
@@ -132,7 +136,7 @@ fn init_logging(
         _ => "trace",
     };
     let filter = EnvFilter::try_from_env("HOLO_LOG")
-        .unwrap_or_else(|_| EnvFilter::new(format!("warn,holo_cli={level},holo_engine={level},holo_onedrive={level},holo_cfapi={level},holo_auth={level}")));
+        .unwrap_or_else(|_| EnvFilter::new(holo_cli::logging::filter(level)));
     let stderr = fmt::layer().with_target(false).with_writer(std::io::stderr);
     if to_file {
         let appender =
@@ -154,26 +158,30 @@ fn init_logging(
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let paths = Paths::resolve()?;
     let daemon = matches!(cli.command, Command::Run);
     let _guard = init_logging(cli.verbose, &paths, daemon);
-    let lock = paths.lock();
-    let result = execute(cli, paths).await;
+    let lock_file = paths.lock();
+    let mut lock = None;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(execute(cli, paths, &mut lock));
+    // Waits for blocking work: file changes a daemon still makes happen under its lock.
+    drop(runtime);
     // Nobody sees the background daemon's stderr. A second instance giving up is routine
     // (the --always task tries every 5 minutes), so that isn't logged.
     if daemon
         && let Err(e) = &result
-        && !cmd::lock_held(&lock)
+        && (lock.is_some() || !holo_cli::lock::held(&lock_file))
     {
         tracing::error!(error = %format!("{e:#}"), "daemon exited with an error");
     }
     result
 }
 
-async fn execute(cli: Cli, paths: Paths) -> anyhow::Result<()> {
+/// `lock` receives the lock if this is the daemon.
+async fn execute(cli: Cli, paths: Paths, lock: &mut Option<File>) -> anyhow::Result<()> {
     let cfg = Config::load(&paths)?;
     let ctx = cmd::Ctx::new(cfg, paths)?;
 
@@ -219,7 +227,7 @@ async fn execute(cli: Cli, paths: Paths) -> anyhow::Result<()> {
             )
             .await
         }
-        Command::Run => cmd::run::run(&ctx).await,
+        Command::Run => cmd::run::run(&ctx, lock).await,
         Command::Status { stream } => cmd::misc::status(&ctx, stream).await,
         Command::Ops { action, stream } => {
             cmd::misc::ops(&ctx, action.unwrap_or(OpsAction::List), stream).await
@@ -231,9 +239,12 @@ async fn execute(cli: Cli, paths: Paths) -> anyhow::Result<()> {
             println!(
                 "{}",
                 if pause {
-                    "Sync paused (files still open on demand). `holo resume` to continue."
+                    format!(
+                        "Sync paused ({}). `holo resume` to continue.",
+                        holo_cli::platform::PAUSED_NOTE
+                    )
                 } else {
-                    "Sync resumed."
+                    "Sync resumed.".into()
                 }
             );
             Ok(())

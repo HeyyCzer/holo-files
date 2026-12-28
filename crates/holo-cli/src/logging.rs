@@ -5,6 +5,17 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use crate::config::Paths;
 
+/// `level` for holo's own crates, warnings from the others.
+pub fn filter(level: &str) -> String {
+    let mut out = String::from("warn");
+    for name in [
+        "cli", "engine", "http", "onedrive", "gdrive", "cfapi", "mirror", "auth",
+    ] {
+        out.push_str(&format!(",holo_{name}={level}"));
+    }
+    out
+}
+
 /// Daily `<prefix>.YYYY-MM-DD.log` (the date before the extension, so it opens in an editor).
 pub fn appender(paths: &Paths, prefix: &str) -> anyhow::Result<RollingFileAppender> {
     Ok(RollingFileAppender::builder()
