@@ -2,17 +2,19 @@ use std::{ops::Range, path::PathBuf};
 
 use chrono::{DateTime, Utc};
 
-/// Local filesystem events reported by the Cloud Filter bridge. Delivered from
-/// platform threads; handlers must only enqueue.
+/// Local filesystem events. Delivered from platform threads; handlers must only enqueue.
 #[derive(Debug, Clone)]
 pub enum LocalEvent {
-    /// Paths whose state may have changed (content, attributes, pin state, new files).
+    /// Paths whose state may have changed (content, attributes, pin state, new files;
+    /// in a mirror also renames and deletes).
     Changed(Vec<PathBuf>),
     /// A placeholder was renamed or moved inside the sync root.
     Renamed { from: PathBuf, to: PathBuf },
     /// A placeholder was deleted (or moved out of the sync root).
     Deleted { path: PathBuf },
-    /// The directory watcher died; the engine should rescan and reconnect.
+    /// Events were lost: only a full scan can tell what changed.
+    Rescan,
+    /// The directory watcher died; the engine falls back to periodic scans.
     WatcherStopped(String),
 }
 
@@ -46,7 +48,7 @@ pub enum HydrateError {
     Other(String),
 }
 
-/// Implemented by the engine; the Cloud Filter bridge calls into it.
+/// Implemented by the engine; backends call into it.
 pub trait CallbackHandler: Send + Sync + 'static {
     /// Blocking: runs on a platform worker thread while the reader waits.
     fn hydrate(
@@ -80,7 +82,7 @@ pub enum PinState {
     Inherit,
 }
 
-/// Snapshot of a local path as Cloud Filter sees it.
+/// Snapshot of a local path.
 #[derive(Debug, Clone)]
 pub struct LocalState {
     pub is_dir: bool,
@@ -94,8 +96,12 @@ pub struct LocalState {
 pub struct PlaceholderState {
     pub in_sync: bool,
     pub pin: PinState,
-    /// Some content is not on disk (dehydrated or partially hydrated).
+    /// Some content is not on disk (dehydrated or partially hydrated). In a mirror: the
+    /// current cloud version is still to be downloaded.
     pub partial: bool,
+    /// Edited (or created) locally while a newer cloud version is still to be
+    /// downloaded: both must be kept. Mirrors only.
+    pub outdated: bool,
     pub identity: Vec<u8>,
 }
 
@@ -113,20 +119,4 @@ impl LocalState {
             .map(|p| p.identity.as_slice())
             .filter(|b| !b.is_empty())
     }
-}
-
-/// Registration parameters for a sync root.
-#[derive(Debug, Clone)]
-pub struct SyncRootSpec {
-    /// Stable provider name shown in the registry (no `!`).
-    pub provider_name: String,
-    /// Unique per root (becomes part of the sync root id; no `!`).
-    pub account_key: String,
-    pub display_name: String,
-    pub path: PathBuf,
-    /// `path,index` icon resource, e.g. `%SystemRoot%\system32\imageres.dll,-1043`.
-    pub icon: String,
-    pub version: String,
-    /// Optional `https://` URL Explorer links to as the recycle bin.
-    pub recycle_bin_url: Option<String>,
 }

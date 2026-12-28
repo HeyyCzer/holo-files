@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 holo-core.workspace = true
 holo-state.workspace = true
-holo-cfapi.workspace = true
+holo-local.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true

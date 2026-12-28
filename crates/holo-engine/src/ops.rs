@@ -9,20 +9,43 @@ use std::{
 
 use anyhow::Context as _;
 use chrono::Utc;
-use holo_core::{ProviderError, RelPath, RemoteItemId, UploadRequest, UploadTarget};
-use holo_state::{ItemRecord, OpRecord, OpState};
+use holo_core::{
+    ProviderError, RelPath, RemoteItem, RemoteItemId, UploadRequest, UploadTarget,
+    ignore_rules::IGNORE_FILE,
+};
+use holo_local::LocalEvent;
+use holo_state::{ItemRecord, OpRecord, OpState, StateStore};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::{adaptive::Controller, context::RootContext};
+use crate::{
+    adaptive::Controller,
+    context::{RootContext, is_ignore_file},
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LocalOp {
-    Upload { path: RelPath },
-    CreateFolder { path: RelPath },
-    Move { id: RemoteItemId, to: RelPath },
-    Delete { id: RemoteItemId, path: RelPath },
+    Upload {
+        path: RelPath,
+    },
+    CreateFolder {
+        path: RelPath,
+    },
+    /// Fetch a file's cloud version (mirrors only). The item's current path is what
+    /// counts; `path` is where it was when queued.
+    Download {
+        id: RemoteItemId,
+        path: RelPath,
+    },
+    Move {
+        id: RemoteItemId,
+        to: RelPath,
+    },
+    Delete {
+        id: RemoteItemId,
+        path: RelPath,
+    },
 }
 
 impl LocalOp {
@@ -30,6 +53,7 @@ impl LocalOp {
         match self {
             Self::Upload { .. } => "upload",
             Self::CreateFolder { .. } => "create_folder",
+            Self::Download { .. } => "download",
             Self::Move { .. } => "move",
             Self::Delete { .. } => "delete",
         }
@@ -44,7 +68,7 @@ pub struct Defer {
     pub delay: Duration,
 }
 
-fn defer(reason: impl Into<String>, delay: Duration) -> anyhow::Error {
+pub(crate) fn defer(reason: impl Into<String>, delay: Duration) -> anyhow::Error {
     Defer {
         reason: reason.into(),
         delay,
@@ -67,8 +91,97 @@ pub fn enqueue_held(ctx: &RootContext, op: &LocalOp, reason: &str) -> anyhow::Re
         .enqueue_held_op(ctx.id(), op.kind(), &serde_json::to_string(op)?, reason)?)
 }
 
+/// Enqueue the move of an item that was found at `to`, unless the cloud already refused
+/// that for good (`false`): then trying again is up to the user.
+pub(crate) fn enqueue_found_move(
+    ctx: &RootContext,
+    id: &RemoteItemId,
+    to: &RelPath,
+) -> anyhow::Result<bool> {
+    let op = LocalOp::Move {
+        id: id.clone(),
+        to: to.clone(),
+    };
+    let payload = serde_json::to_string(&op)?;
+    let refused = ctx.state.ops_in(ctx.id(), op.kind(), OpState::Failed)?;
+    if refused.iter().any(|r| r.payload == payload) {
+        return Ok(false);
+    }
+    enqueue(ctx, &op)?;
+    Ok(true)
+}
+
+/// Deletions waiting for the user's confirmation.
+pub(crate) struct Held(HashSet<RemoteItemId>);
+
+pub(crate) fn held_deletes(ctx: &RootContext) -> anyhow::Result<Held> {
+    let ops = ctx.state.ops_in(ctx.id(), "delete", OpState::Held)?;
+    let id = |rec: &OpRecord| match serde_json::from_str(&rec.payload) {
+        Ok(LocalOp::Delete { id, .. }) => Some(id),
+        _ => None,
+    };
+    Ok(Held(ops.iter().filter_map(id).collect()))
+}
+
+impl Held {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the item or a folder it is in is among them.
+    pub fn covers(&self, ctx: &RootContext, item: &ItemRecord) -> anyhow::Result<bool> {
+        let mut path = Some(item.rel_path.clone());
+        while let Some(p) = path.filter(|p| !p.is_root()) {
+            if let Some(i) = ctx.state.item_by_path(ctx.id(), &p)?
+                && self.0.contains(&i.remote_id)
+            {
+                return Ok(true);
+            }
+            path = p.parent();
+        }
+        Ok(self.0.contains(&item.remote_id))
+    }
+
+    /// Whether something below `folder` is among them.
+    pub fn any_in(&self, ctx: &RootContext, folder: &RelPath) -> anyhow::Result<bool> {
+        let items = ctx.state.subtree(ctx.id(), folder)?;
+        Ok(items.iter().any(|i| self.0.contains(&i.remote_id)))
+    }
+}
+
+/// How often to wait for the poller to bring the item whose name an upload or move wants.
+const NAME_RETRIES: u32 = 8;
+
+/// Something in the cloud that we don't know has the name of `path`. Normally the poller
+/// is about to bring it. If not, it was skipped at some point (ignored then, or failed to
+/// apply), which only a full listing makes up for.
+fn name_taken(ctx: &RootContext, path: &RelPath) -> anyhow::Error {
+    ctx.wake_remote.notify_one();
+    let times = {
+        let mut all = ctx.name_conflicts.lock().unwrap_or_else(|p| p.into_inner());
+        let n = all.entry(path.key()).or_default();
+        *n += 1;
+        *n
+    };
+    if times == 3
+        && let Err(e) = crate::remote::Relist::now(ctx)
+    {
+        return e;
+    }
+    if times > NAME_RETRIES {
+        return anyhow::anyhow!(
+            "the cloud has something else with this name, which can't be synced here"
+        );
+    }
+    defer(
+        "name exists remotely; waiting for remote sync",
+        Duration::from_secs(15),
+    )
+}
+
 /// How long to wait before looking again at a file another process is writing.
 const IN_USE_RETRY: Duration = Duration::from_secs(60);
+const RULES_RETRY: Duration = Duration::from_secs(10);
 
 fn backoff(attempts: u32) -> Duration {
     Duration::from_secs((5u64 << attempts.min(7)).min(600))
@@ -118,7 +231,9 @@ fn exclusive(op: &LocalOp) -> bool {
 
 fn op_path(op: &LocalOp) -> &RelPath {
     match op {
-        LocalOp::Upload { path } | LocalOp::CreateFolder { path } => path,
+        LocalOp::Upload { path }
+        | LocalOp::CreateFolder { path }
+        | LocalOp::Download { path, .. } => path,
         LocalOp::Move { to, .. } => to,
         LocalOp::Delete { path, .. } => path,
     }
@@ -304,8 +419,29 @@ pub async fn run(ctx: Arc<RootContext>, mut shutdown: watch::Receiver<bool>) {
     publish(&mut progress, &running);
 }
 
+/// Whether trying again would fail the same way.
+fn is_hopeless(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref(),
+        Some(ProviderError::InvalidName(_) | ProviderError::Forbidden(_))
+    )
+}
+
+/// Whether every op would fail now, whatever it does: offline, throttled, signed out.
+/// That can last for days and says nothing against the op.
+fn is_outage(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref(),
+        Some(
+            ProviderError::Network(_)
+                | ProviderError::Throttled { .. }
+                | ProviderError::Unauthorized(_)
+        )
+    )
+}
+
 /// Record an op's outcome. `Some(true)` done, `Some(false)` failed for good, `None` retried later.
-fn finish(
+pub(crate) fn finish(
     ctx: &RootContext,
     rec: &OpRecord,
     op: &LocalOp,
@@ -313,16 +449,24 @@ fn finish(
 ) -> Option<bool> {
     let mut failed_with = None;
     let (outcome, status) = match result {
-        Ok(()) => (ctx.state.complete_op(rec.id), Some(true)),
+        Ok(()) => {
+            let mut conflicts = ctx.name_conflicts.lock().unwrap_or_else(|p| p.into_inner());
+            conflicts.remove(&op_path(op).key());
+            drop(conflicts);
+            tracing::trace!(?op, "op done");
+            (ctx.state.complete_op(rec.id), Some(true))
+        }
         Err(e) => match e.downcast_ref::<Defer>() {
             Some(d) => {
                 tracing::debug!(op = ?op, reason = %d.reason, "op deferred");
                 (
-                    ctx.state.retry_op(rec.id, &d.reason, Utc::now() + d.delay),
+                    ctx.state.defer_op(rec.id, &d.reason, Utc::now() + d.delay),
                     None,
                 )
             }
-            None if rec.attempts + 1 >= ctx.cfg.max_op_attempts => {
+            None if is_hopeless(&e)
+                || (rec.attempts + 1 >= ctx.cfg.max_op_attempts && !is_outage(&e)) =>
+            {
                 let msg = format!("{e:#}");
                 tracing::error!(op = ?op, error = %msg, "op failed permanently");
                 let r = ctx.state.set_op_state(rec.id, OpState::Failed, Some(&msg));
@@ -355,6 +499,9 @@ fn record(ctx: &RootContext, op: &LocalOp, error: Option<&str>) {
     let (kind, path) = match op {
         LocalOp::Upload { path } => (ActivityKind::Uploaded, path),
         LocalOp::CreateFolder { path } => (ActivityKind::FolderCreated, path),
+        // Successes are recorded by the download itself, which may have had nothing to do.
+        LocalOp::Download { .. } if error.is_none() => return,
+        LocalOp::Download { path, .. } => (ActivityKind::Downloaded, path),
         LocalOp::Move { to, .. } => (ActivityKind::Moved, to),
         LocalOp::Delete { path, .. } => (ActivityKind::Deleted, path),
     };
@@ -371,7 +518,7 @@ fn record(ctx: &RootContext, op: &LocalOp, error: Option<&str>) {
     });
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     ctx: &Arc<RootContext>,
     f: impl FnOnce(&RootContext) -> std::io::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
@@ -379,13 +526,97 @@ async fn blocking<T: Send + 'static>(
     Ok(tokio::task::spawn_blocking(move || f(&c)).await??)
 }
 
+/// Where the user moved `item`, if they did.
+async fn moved_to(ctx: &Arc<RootContext>, item: &ItemRecord) -> anyhow::Result<Option<RelPath>> {
+    let (c, id, path) = (ctx.clone(), item.remote_id.clone(), item.rel_path.clone());
+    tokio::task::spawn_blocking(move || crate::local::whereabouts(&c, &id, &path)).await?
+}
+
 pub async fn execute(ctx: &Arc<RootContext>, op: &LocalOp) -> anyhow::Result<()> {
+    // Ops are queued in the middle of applying a cloud change: they need its outcome.
+    blocking(ctx, |c| {
+        drop(c.lock_tree());
+        Ok(())
+    })
+    .await?;
     match op {
-        LocalOp::Upload { path } => upload(ctx, path).await,
-        LocalOp::CreateFolder { path } => ensure_remote_dir(ctx, path).await.map(|_| ()),
+        LocalOp::Upload { path } => {
+            rules_known(ctx, path).await?;
+            upload(ctx, path).await
+        }
+        LocalOp::CreateFolder { path } => {
+            rules_known(ctx, path).await?;
+            // Deleted or moved since (by the cloud, too): not at this path any more.
+            let l = ctx.local(path);
+            let st = blocking(ctx, move |c| c.tree.state(&l)).await?;
+            if st.is_none_or(|st| !st.is_dir) {
+                return Ok(());
+            }
+            let id = ensure_remote_dir(ctx, path).await?;
+            let path = path.clone();
+            blocking(ctx, move |c| link_folder(c, &path, &id)).await
+        }
+        LocalOp::Download { id, .. } => crate::download::run(ctx, id).await,
         LocalOp::Move { id, to } => move_item(ctx, id, to).await,
         LocalOp::Delete { id, path } => delete(ctx, id, path).await,
     }
+}
+
+/// Mirrors: nothing is uploaded while a `.holoignore` that may exclude it is still to be
+/// downloaded.
+async fn rules_known(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
+    if ctx.tree.on_demand() || is_ignore_file(path) {
+        return Ok(());
+    }
+    let path = path.clone();
+    let waiting = blocking(ctx, move |c| {
+        for dir in std::iter::successors(path.parent(), RelPath::parent) {
+            let st = c.tree.state(&c.local(&dir.join(IGNORE_FILE)))?;
+            if st.is_some_and(|s| s.placeholder.is_some_and(|p| p.partial)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if waiting {
+        return Err(defer("waiting for ignore rules", RULES_RETRY));
+    }
+    Ok(())
+}
+
+/// Mirrors: a folder deleted and made anew is the same item, but doesn't say so yet.
+fn link_folder(ctx: &RootContext, path: &RelPath, id: &RemoteItemId) -> std::io::Result<()> {
+    if ctx.tree.on_demand() {
+        return Ok(());
+    }
+    let _guard = ctx.lock_tree();
+    let l = ctx.local(path);
+    match ctx.tree.state(&l)? {
+        Some(st) if st.is_dir && st.identity().is_none() => {
+            ctx.tree.mark_synced(&l, id.as_str().as_bytes(), None)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The item known at `path`. Item paths are case-insensitive, so where the disk isn't,
+/// it may be another file's: `A.txt` must not be taken for a synced `a.txt`.
+fn known_at(ctx: &RootContext, path: &RelPath) -> anyhow::Result<Option<ItemRecord>> {
+    let Some(item) = ctx.state.item_by_path(ctx.id(), path)? else {
+        return Ok(None);
+    };
+    if ctx.tree.case_sensitive()
+        && item.rel_path != *path
+        && ctx.tree.state(&ctx.local(&item.rel_path))?.is_some()
+    {
+        return Err(ProviderError::InvalidName(format!(
+            "{path} differs only in upper/lower case from {}, which is already synced; rename one of them",
+            item.rel_path
+        ))
+        .into());
+    }
+    Ok(Some(item))
 }
 
 /// Remote id of folder `rel`, creating it (and its parents) remotely if needed.
@@ -396,13 +627,32 @@ pub async fn ensure_remote_dir(
     if rel.is_root() {
         return Ok(ctx.remote_root().clone());
     }
-    if let Some(r) = ctx.state.item_by_path(ctx.id(), rel)?
+    if let Some(r) = known_at(ctx, rel)?
         && r.is_dir
+        && (r.rel_path == *rel || !ctx.tree.case_sensitive())
     {
+        make_way_for_new(ctx, &r).await?;
         return Ok(r.remote_id);
     }
     let _guard = ctx.dir_lock.lock().await;
     create_remote_dir(ctx, rel).await
+}
+
+/// Mirrors: a new folder where `known` is recorded is taken for that one, unless the user
+/// just moved that away. Then the name has to be freed first (error: try again).
+async fn make_way_for_new(ctx: &Arc<RootContext>, known: &ItemRecord) -> anyhow::Result<()> {
+    if ctx.tree.on_demand() {
+        return Ok(());
+    }
+    let l = ctx.local(&known.rel_path);
+    let st = blocking(ctx, move |c| c.tree.state(&l)).await?;
+    if st.is_some_and(|st| st.is_dir && st.identity().is_none())
+        && let Some(place) = moved_to(ctx, known).await?
+    {
+        make_way(ctx, known, &place).await?;
+        return Err(defer("its name was just freed", Duration::ZERO));
+    }
+    Ok(())
 }
 
 /// `ensure_remote_dir` body; caller holds `dir_lock` (re-checks the state under it).
@@ -410,40 +660,123 @@ async fn create_remote_dir(ctx: &Arc<RootContext>, rel: &RelPath) -> anyhow::Res
     if rel.is_root() {
         return Ok(ctx.remote_root().clone());
     }
-    if let Some(r) = ctx.state.item_by_path(ctx.id(), rel)?
+    if let Some(r) = known_at(ctx, rel)?
         && r.is_dir
     {
-        return Ok(r.remote_id);
+        if r.rel_path == *rel || !ctx.tree.case_sensitive() {
+            make_way_for_new(ctx, &r).await?;
+            return Ok(r.remote_id);
+        }
+        // Made anew in another upper/lower case: that is a rename.
+        let (path, id) = (rel.clone(), r.remote_id);
+        blocking(ctx, move |c| link_folder(c, &path, &id)).await?;
+    }
+    let l = ctx.local(rel);
+    let st = blocking(ctx, move |c| c.tree.state(&l)).await?;
+    if let Some(id) = st.as_ref().and_then(crate::decide::identity)
+        && ctx.state.item(ctx.id(), &id)?.is_some()
+    {
+        // A known folder that was moved here: creating it again would split it in two.
+        if !enqueue_found_move(ctx, &id, rel)? {
+            return Ok(id);
+        }
+        return Err(defer(
+            "waiting for its folder's move",
+            Duration::from_secs(5),
+        ));
     }
     let parent = Box::pin(create_remote_dir(ctx, &rel.parent().unwrap_or_default())).await?;
     let item = match ctx.provider.create_folder(&parent, rel.name()).await {
         Ok(item) => item,
         Err(ProviderError::NameConflict) => {
-            let remote_path = format!(
-                "{}/{}",
-                ctx.root.remote_path.trim_end_matches('/'),
-                rel.as_str()
-            );
-            ctx.provider.item_by_path(&remote_path).await?
+            // Something that made way for it here, and may even be in it now?
+            if let Some(occ) = ctx.state.item_by_path(ctx.id(), rel)?
+                && let Some(place) = moved_to(ctx, &occ).await?
+            {
+                make_way(ctx, &occ, &place).await?;
+                return Err(defer("its name was just freed", Duration::ZERO));
+            }
+            let existing = ctx.provider.child(&parent, rel.name()).await?;
+            // Adopting it would hide what it contains if the change feed only reports
+            // the folder itself, so let the poller bring it in.
+            if !existing.is_dir() || !ctx.provider.capabilities().scoped_changes {
+                return Err(name_taken(ctx, rel));
+            }
+            existing
         }
         Err(e) => return Err(e.into()),
     };
-    let (local, id) = (ctx.local(rel), item.id.clone());
-    ctx.suppress.add(rel);
-    blocking(ctx, move |c| match c.tree.state(&local)? {
-        Some(_) => c.tree.mark_synced(&local, id.as_str().as_bytes(), None),
-        None => Ok(()),
+    let (c, rel) = (ctx.clone(), rel.clone());
+    tokio::task::spawn_blocking(move || {
+        let _guard = c.lock_tree();
+        let mut item = item;
+        let rel = match c.state.item(c.id(), &item.id)? {
+            // The change feed was faster, and may already tell of a rename.
+            Some(known) => {
+                item.name = known.name;
+                item.parent_id = known.parent_id;
+                known.rel_path
+            }
+            None => path_now(&c, &rel, &parent)?,
+        };
+        let local = c.local(&rel);
+        c.suppress.add(&rel);
+        if c.tree.state(&local)?.is_some() {
+            c.tree
+                .mark_synced(&local, item.id.as_str().as_bytes(), None)?;
+        } else {
+            // Deleted meanwhile, which meant nothing before it was a known item.
+            let _ = c.events.send(LocalEvent::Changed(vec![local]));
+        }
+        c.state
+            .upsert_item(&ItemRecord::from_remote(c.id(), &item, rel))?;
+        Ok(item.id)
     })
-    .await?;
-    ctx.state
-        .upsert_item(&ItemRecord::from_remote(ctx.id(), &item, rel.clone()))?;
-    Ok(item.id)
+    .await?
+}
+
+/// Where what was at `path`, in the folder `parent`, is by now: a cloud change may have
+/// moved the folder while we were talking to the provider. Hold the tree lock.
+fn path_now(ctx: &RootContext, path: &RelPath, parent: &RemoteItemId) -> anyhow::Result<RelPath> {
+    Ok(match ctx.state.item(ctx.id(), parent)? {
+        Some(folder) => folder.rel_path.join(path.name()),
+        None => path.clone(),
+    })
+}
+
+/// Marks a name in a cloud folder as being uploaded to, until dropped.
+struct Uploading<'a>(&'a RootContext, (RemoteItemId, String));
+
+impl<'a> Uploading<'a> {
+    fn start(ctx: &'a RootContext, parent: &RemoteItemId, name: &str) -> Option<Self> {
+        let key = (parent.clone(), name.to_owned());
+        let mut all = ctx.uploading.lock().unwrap_or_else(|p| p.into_inner());
+        // Not `then_some`: a guard made for nothing locks this again when dropped.
+        all.insert(key.clone()).then(|| Self(ctx, key))
+    }
+}
+
+impl Drop for Uploading<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.uploading.lock().unwrap_or_else(|p| p.into_inner());
+        all.remove(&self.1);
+    }
 }
 
 async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
     let local = ctx.local(path);
     let l = local.clone();
     let Some(st) = blocking(ctx, move |c| c.tree.state(&l)).await? else {
+        if ctx.tree.on_demand()
+            && ctx.state.item_by_path(ctx.id(), path)?.is_some()
+            && blocking(ctx, |c| c.tree.state(&c.local_root))
+                .await?
+                .is_some()
+        {
+            // Replaced by a new file, and then that was deleted: Windows only reports
+            // what happens to files it knows as ours.
+            let _ = ctx.events.send(LocalEvent::Deleted { path: local });
+        }
         return Ok(());
     };
     if ctx.is_ignored(path, st.is_dir) {
@@ -459,6 +792,19 @@ async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
     // only metadata changed (e.g. a local rename clears in-sync). Reading it would fail
     // anyway, since our connection blocks self-hydration (os error 395).
     if let Some(ph) = &st.placeholder
+        && ph.outdated
+    {
+        // A newer cloud version is due here too: the download sorts out both.
+        let known = match crate::decide::identity(&st) {
+            Some(id) => ctx.state.item(ctx.id(), &id)?,
+            None => known_at(ctx, path)?,
+        };
+        if let Some(item) = known {
+            crate::download::fetch(ctx, &item.remote_id, &item.rel_path)?;
+        }
+        return Ok(());
+    }
+    if let Some(ph) = &st.placeholder
         && ph.partial
         && !ph.identity.is_empty()
     {
@@ -466,8 +812,7 @@ async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
         blocking(ctx, move |c| c.tree.mark_synced(&l, &id, None)).await?;
         return Ok(());
     }
-    let age = Utc::now() - st.modified;
-    if age.to_std().unwrap_or_default() < ctx.cfg.settle_time {
+    if crate::local::settling(ctx, &st) {
         return Err(defer("file still being written", ctx.cfg.settle_time));
     }
     // Checked locally before any hashing or network: logs and databases held open
@@ -478,17 +823,32 @@ async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
     }
 
     let parent_id = ensure_remote_dir(ctx, &path.parent().unwrap_or_default()).await?;
+    // Two ops for one new file, from before and after its folder was renamed, would make
+    // two items of it.
+    let Some(_uploading) = Uploading::start(ctx, &parent_id, path.name()) else {
+        return Err(defer("already being uploaded", Duration::from_secs(1)));
+    };
     let by_identity = match st.identity().and_then(|b| std::str::from_utf8(b).ok()) {
         Some(id) => ctx.state.item(ctx.id(), &RemoteItemId::new(id))?,
         None => None,
     };
     let mut base = match by_identity {
         Some(b) => Some(b),
-        None => ctx
-            .state
-            .item_by_path(ctx.id(), path)?
-            .filter(|b| !b.is_dir),
+        None => known_at(ctx, path)?.filter(|b| !b.is_dir),
     };
+    if let Some(b) = &base
+        && b.rel_path != *path
+        && b.rel_path.key() != path.key()
+        && refused_moves(ctx)?.destination(&b.rel_path).as_ref() != Some(path)
+        && enqueue_found_move(ctx, &b.remote_id, path)?
+    {
+        // Recording the item here would hide that the cloud has it elsewhere.
+        return Err(defer("waiting for its move", Duration::from_secs(5)));
+    }
+
+    // Taken before the content is read, so an edit during any of this is noticed.
+    let l = local.clone();
+    let usn = blocking(ctx, move |c| c.tree.usn(&l)).await?;
 
     // Unchanged content (touch, save without edits, first sync over identical files).
     if let Some(b) = &base
@@ -498,18 +858,16 @@ async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
         let same = blocking(ctx, move |c| {
             let same = c.tree.hash(&l, h.algo)?.as_ref() == Some(&h);
             if same {
-                c.tree.mark_synced(&l, id.as_str().as_bytes(), None)?;
+                c.tree.mark_synced(&l, id.as_str().as_bytes(), usn)?;
             }
             Ok(same)
         })
         .await?;
         if same {
-            return Ok(());
+            return follow_respelling(ctx, b, path);
         }
     }
 
-    let l = local.clone();
-    let usn = blocking(ctx, move |c| c.tree.usn(&l)).await?;
     loop {
         let target = match &base {
             Some(b) => UploadTarget::Replace {
@@ -528,40 +886,41 @@ async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
         };
         match ctx.provider.upload(req).await {
             Ok(item) => {
-                ctx.suppress.add(path);
-                let (l, id) = (local.clone(), item.id.clone());
-                let marked = blocking(ctx, move |c| {
-                    c.tree.mark_synced(&l, id.as_str().as_bytes(), usn)
-                })
-                .await;
-                ctx.state
-                    .upsert_item(&ItemRecord::from_remote(ctx.id(), &item, path.clone()))?;
-                if let Err(e) = marked {
-                    tracing::info!(path = %path, error = %e, "file changed during upload; uploading again");
-                    enqueue(ctx, &LocalOp::Upload { path: path.clone() })?;
-                }
-                tracing::info!(path = %path, size = st.size, "uploaded");
-                return Ok(());
+                let sent = Sent {
+                    path: path.clone(),
+                    parent: parent_id,
+                    base,
+                    item,
+                    usn,
+                };
+                let c = ctx.clone();
+                return tokio::task::spawn_blocking(move || record_upload(&c, sent)).await?;
             }
             Err(ProviderError::PreconditionFailed) => {
                 // Changed remotely since our base: keep both versions.
-                let p = path.clone();
-                blocking(ctx, move |c| {
-                    crate::remote::move_aside(c, &p)
-                        .map(|_| ())
-                        .map_err(std::io::Error::other)
+                let (c, p) = (ctx.clone(), path.clone());
+                let expected = base.as_ref().map(ItemRecord::to_remote);
+                tokio::task::spawn_blocking(move || {
+                    let _guard = c.lock_tree();
+                    crate::remote::move_aside(&c, &p, expected.as_ref().map(|i| &i.id))?;
+                    // Until the poller brings the new version, the empty spot must not
+                    // look like the user deleted the file.
+                    if let Some(item) = expected.filter(|_| !c.tree.on_demand()) {
+                        let parent = c.local(&p.parent().unwrap_or_default());
+                        c.tree.create_placeholder(
+                            &parent,
+                            p.name(),
+                            &crate::remote::spec(&item),
+                        )?;
+                    }
+                    anyhow::Ok(())
                 })
-                .await?;
+                .await??;
                 ctx.wake_remote.notify_one();
                 return Ok(());
             }
             Err(ProviderError::NameConflict) => {
-                // Exists remotely but we haven't seen it yet: let the poller catch up.
-                ctx.wake_remote.notify_one();
-                return Err(defer(
-                    "name exists remotely; waiting for remote sync",
-                    Duration::from_secs(15),
-                ));
+                return Err(name_taken(ctx, path));
             }
             Err(ProviderError::NotFound) if base.is_some() => {
                 // Base was deleted remotely: upload as a new file instead.
@@ -578,10 +937,106 @@ async fn upload(ctx: &Arc<RootContext>, path: &RelPath) -> anyhow::Result<()> {
     }
 }
 
+/// A finished upload.
+struct Sent {
+    path: RelPath,
+    parent: RemoteItemId,
+    /// The version it replaced.
+    base: Option<ItemRecord>,
+    item: RemoteItem,
+    /// Of the file that was sent.
+    usn: Option<i64>,
+}
+
+/// Record that the cloud has what we sent, wherever the file and the item are by now
+/// (blocking).
+fn record_upload(ctx: &RootContext, sent: Sent) -> anyhow::Result<()> {
+    let _guard = ctx.lock_tree();
+    let Sent {
+        path,
+        parent,
+        base,
+        mut item,
+        usn,
+    } = sent;
+    let id = item.id.clone();
+    let mut newer = false;
+    let recorded = match ctx.state.item(ctx.id(), &id)? {
+        Some(known) => {
+            // Did the change feed bring an edit while we were sending? Not our base any
+            // more, nor what we sent: then it came after that.
+            let now = known.to_remote();
+            newer = now.content_differs(&item)
+                && base.is_none_or(|b| b.to_remote().content_differs(&now));
+            if newer {
+                item = now;
+            } else {
+                // Renamed or moved in the cloud meanwhile? The change feed brings that,
+                // unless it looks known already.
+                item.name = known.name;
+                item.parent_id = known.parent_id;
+            }
+            if known.rel_path.key() == path.key() && !ctx.tree.case_sensitive() {
+                path.clone()
+            } else {
+                known.rel_path
+            }
+        }
+        None => path_now(ctx, &path, &parent)?,
+    };
+    // Normally the same, unless the cloud moved it or refuses to.
+    let here = match ctx.tree.state(&ctx.local(&path)) {
+        Ok(Some(st))
+            if !st.is_dir && crate::decide::identity(&st).is_none_or(|other| other == id) =>
+        {
+            path
+        }
+        _ => recorded.clone(),
+    };
+    ctx.suppress.add(&here);
+    let local = ctx.local(&here);
+    let marked = ctx.tree.mark_synced(&local, id.as_str().as_bytes(), usn);
+    let record = ItemRecord::from_remote(ctx.id(), &item, recorded);
+    ctx.state.upsert_item(&record)?;
+    match marked {
+        Ok(()) if newer => {
+            let spec = crate::remote::spec(&item);
+            if ctx.tree.update_placeholder(&local, &spec, true)? {
+                crate::download::fetch(ctx, &id, &here)?;
+            }
+        }
+        Ok(()) => {}
+        Err(_) if matches!(ctx.tree.state(&local), Ok(None)) => {
+            // Deleted or moved away, which meant nothing before it was a known item. The
+            // new place is uploaded on its own.
+            tracing::info!(path = %here, "file gone during upload");
+            let path = here.clone();
+            enqueue(ctx, &LocalOp::Delete { id, path })?;
+        }
+        Err(e) => {
+            tracing::info!(path = %here, error = %e, "file changed during upload; uploading again");
+            // So that it is known as this item if it is deleted or moved before that.
+            let _ = ctx.tree.mark_edited(&local, id.as_str().as_bytes());
+            enqueue(ctx, &LocalOp::Upload { path: here.clone() })?;
+        }
+    }
+    tracing::info!(path = %here, size = item.size, "uploaded");
+    follow_respelling(ctx, &record, &here)
+}
+
+/// After the content of `item`, now at `path`: a file made anew in another upper/lower
+/// case, where that makes a different file, is renamed in the cloud as well.
+fn follow_respelling(ctx: &RootContext, item: &ItemRecord, path: &RelPath) -> anyhow::Result<()> {
+    if ctx.tree.case_sensitive() && item.rel_path != *path && item.rel_path.key() == path.key() {
+        enqueue_found_move(ctx, &item.remote_id, path)?;
+    }
+    Ok(())
+}
+
 async fn move_item(ctx: &Arc<RootContext>, id: &RemoteItemId, to: &RelPath) -> anyhow::Result<()> {
     let Some(current) = ctx.state.item(ctx.id(), id)? else {
-        enqueue(ctx, &LocalOp::Upload { path: to.clone() })?;
-        return Ok(());
+        // Deleted in the cloud meanwhile, with everything in it.
+        return upload_anew(ctx, to).await;
     };
     if current.rel_path == *to {
         return Ok(());
@@ -591,20 +1046,20 @@ async fn move_item(ctx: &Arc<RootContext>, id: &RemoteItemId, to: &RelPath) -> a
     }
     // Where the item really is now decides what the rename event meant.
     let (src, dst) = (ctx.local(&current.rel_path), ctx.local(to));
-    let ours = id.as_str().as_bytes().to_vec();
+    let ours = id.clone();
     let same_file = current.rel_path.key() == to.key();
-    let (still_at_src, at_dst) = blocking(ctx, move |c| {
-        let still_at_src = !same_file
-            && c.tree
-                .state(&src)?
-                .is_some_and(|s| s.identity() == Some(ours.as_slice()));
-        let at_dst = c
-            .tree
-            .state(&dst)?
-            .and_then(|s| s.identity().map(<[u8]>::to_vec));
-        Ok((still_at_src, at_dst))
+    let (still_at_src, dst_state) = blocking(ctx, move |c| {
+        let still_at_src = !same_file && crate::decide::holds(c.tree.as_ref(), &src, &ours)?;
+        Ok((still_at_src, c.tree.state(&dst)?))
     })
     .await?;
+    if dst_state.is_none() && !still_at_src && !ctx.tree.on_demand() {
+        // Moved on or deleted since: that decides, not a stop along the way.
+        let src = ctx.local(&current.rel_path);
+        let _ = ctx.events.send(LocalEvent::Changed(vec![src]));
+        return Ok(());
+    }
+    let at_dst = dst_state.and_then(|s| s.identity().map(<[u8]>::to_vec));
     if still_at_src {
         // A copy that kept the placeholder data (ReplaceFile's backup, e.g. ShareX
         // config backups), not a move: moving would leave two local files claiming one
@@ -614,6 +1069,9 @@ async fn move_item(ctx: &Arc<RootContext>, id: &RemoteItemId, to: &RelPath) -> a
             blocking(ctx, move |c| c.tree.detach(&l)).await?;
         }
         tracing::info!(from = %current.rel_path, to = %to, "rename kept its source: uploading as a copy");
+        if !ctx.tree.on_demand() {
+            return upload_anew(ctx, to).await;
+        }
         enqueue(ctx, &LocalOp::Upload { path: to.clone() })?;
         return Ok(());
     }
@@ -629,28 +1087,87 @@ async fn move_item(ctx: &Arc<RootContext>, id: &RemoteItemId, to: &RelPath) -> a
     // Only clear the target when the file there is ours: then whatever the remote has
     // at that name was overwritten locally.
     let mut cleared = at_dst.as_deref() != Some(id.as_str().as_bytes());
+    // The name here can differ from the cloud's (one that isn't valid here, or taken by
+    // a sibling): only a real rename may change the latter.
+    let mut name = if to.name() == current.rel_path.name() {
+        current.name.as_str()
+    } else {
+        to.name()
+    };
     loop {
-        match ctx.provider.move_item(id, &parent, to.name()).await {
+        match ctx.provider.move_item(id, &parent, name).await {
+            Err(ProviderError::NameConflict) if name != to.name() => name = to.name(),
             Err(ProviderError::NameConflict) if !cleared => {
                 cleared = true;
-                // Rename over an existing file (MoveFileEx replace): the overwritten item
-                // only disappears locally, so no delete was ever queued for it.
-                if let Some(occ) = ctx.state.item_by_path(ctx.id(), to)?
-                    && occ.remote_id != *id
-                    && !occ.is_dir
-                {
+                let occupant = ctx.state.item_by_path(ctx.id(), to)?;
+                let Some(occ) = occupant.filter(|o| o.remote_id != *id) else {
+                    return Err(name_taken(ctx, to));
+                };
+                if let Some(place) = moved_to(ctx, &occ).await? {
+                    // Moved as well, perhaps to where this one comes from.
+                    make_way(ctx, &occ, &place).await?;
+                } else if !occ.is_dir {
+                    // Rename over an existing file (MoveFileEx replace): the overwritten
+                    // item only disappears locally, so no delete was ever queued for it.
                     delete(ctx, &occ.remote_id, to).await?;
-                    continue;
+                } else {
+                    return Err(name_taken(ctx, to));
                 }
-                ctx.wake_remote.notify_one();
-                return Err(defer(
-                    "target name exists remotely",
-                    Duration::from_secs(15),
-                ));
             }
             r => return finish_move(ctx, &current, to, r).await,
         }
     }
+}
+
+/// Take the name of `item` off it in the cloud, for another item. The user moved it to
+/// `place`, but that name may in turn depend on this one's: two that swapped names would
+/// wait for each other forever.
+async fn make_way(
+    ctx: &Arc<RootContext>,
+    item: &ItemRecord,
+    place: &RelPath,
+) -> anyhow::Result<()> {
+    let id = item.remote_id.clone();
+    let to = place.clone();
+    enqueue(ctx, &LocalOp::Move { id, to })?;
+    let name = format!(
+        "{} (moving {:06x})",
+        item.name,
+        Utc::now().timestamp_micros() & 0xff_ffff
+    );
+    let parent = item.parent_id.as_ref().unwrap_or(ctx.remote_root());
+    // Recorded first: in the change feed it must not look like somebody else's rename.
+    let record = |old: &ItemRecord, name: &str, rel_path: RelPath| -> anyhow::Result<()> {
+        let _guard = ctx.lock_tree();
+        if old.is_dir {
+            ctx.state
+                .rebase_subtree(ctx.id(), &old.rel_path, &rel_path)?;
+        }
+        Ok(ctx.state.upsert_item(&ItemRecord {
+            name: name.to_owned(),
+            rel_path,
+            ..old.clone()
+        })?)
+    };
+    let aside = item.rel_path.parent().unwrap_or_default().join(&name);
+    record(item, &name, aside.clone())?;
+    if let Err(e) = ctx.provider.move_item(&item.remote_id, parent, &name).await {
+        let moved = ItemRecord {
+            rel_path: aside,
+            ..item.clone()
+        };
+        record(&moved, &item.name, item.rel_path.clone())?;
+        return Err(e).context("move");
+    }
+    Ok(())
+}
+
+/// Send what is at `rel` to the cloud, which knows nothing of it (any more).
+async fn upload_anew(ctx: &Arc<RootContext>, rel: &RelPath) -> anyhow::Result<()> {
+    enqueue(ctx, &LocalOp::Upload { path: rel.clone() })?;
+    let (c, rel) = (ctx.clone(), rel.clone());
+    // For a folder, the op doesn't include the contents.
+    Ok(tokio::task::spawn_blocking(move || crate::local::look_again(&c, &rel)).await?)
 }
 
 /// Delete the remote item of a stale move, unless any of it still lives locally under
@@ -678,12 +1195,17 @@ async fn drop_stale(
         tracing::warn!(from = %current.rel_path, to = %to, "stale move: target already synced, old copy still referenced; leaving it");
         return Ok(());
     }
+    if let Some(place) = moved_to(ctx, current).await? {
+        // It just moved on.
+        enqueue_found_move(ctx, &current.remote_id, &place)?;
+        return Ok(());
+    }
     tracing::info!(from = %current.rel_path, to = %to, "stale move: target already synced as another item; removing the old copy");
     delete(ctx, &current.remote_id, &current.rel_path).await
 }
 
 fn identities_under(
-    tree: &dyn crate::local_tree::LocalTree,
+    tree: &dyn holo_local::LocalTree,
     p: &std::path::Path,
     out: &mut HashSet<Vec<u8>>,
 ) -> std::io::Result<()> {
@@ -701,6 +1223,44 @@ fn identities_under(
     Ok(())
 }
 
+fn record_move(
+    ctx: &RootContext,
+    from: &ItemRecord,
+    to: &RelPath,
+    mut item: RemoteItem,
+) -> anyhow::Result<()> {
+    {
+        let _guard = ctx.lock_tree();
+        let known = ctx.state.item(ctx.id(), &item.id)?;
+        if known.is_none() && matches!(ctx.tree.state(&ctx.local(to)), Ok(None)) {
+            // Forgotten meanwhile, as its old folder was deleted in the cloud, and then
+            // deleted here too. Nobody would notice that any more.
+            let (id, path) = (item.id.clone(), to.clone());
+            enqueue(ctx, &LocalOp::Delete { id, path })?;
+        }
+        let known = known.as_ref().unwrap_or(from).to_remote();
+        if from.is_dir {
+            ctx.state.rebase_subtree(ctx.id(), &from.rel_path, to)?;
+        }
+        // Edited in the cloud meanwhile? The change feed brings that, unless it looks
+        // known already.
+        if known.content_differs(&item) {
+            item = RemoteItem {
+                name: item.name,
+                parent_id: item.parent_id,
+                ..known
+            };
+        }
+        ctx.state
+            .upsert_item(&ItemRecord::from_remote(ctx.id(), &item, to.clone()))?;
+    }
+    tracing::info!(from = %from.rel_path, to = %to, "moved");
+    if !ctx.tree.on_demand() {
+        crate::local::look_again(ctx, to);
+    }
+    Ok(())
+}
+
 async fn finish_move(
     ctx: &Arc<RootContext>,
     current: &ItemRecord,
@@ -709,30 +1269,117 @@ async fn finish_move(
 ) -> anyhow::Result<()> {
     match result {
         Ok(item) => {
-            if current.is_dir {
-                ctx.state.rebase_subtree(ctx.id(), &current.rel_path, to)?;
-            }
-            ctx.state
-                .upsert_item(&ItemRecord::from_remote(ctx.id(), &item, to.clone()))?;
-            tracing::info!(from = %current.rel_path, to = %to, "moved");
-            Ok(())
+            let (c, from, to) = (ctx.clone(), current.clone(), to.clone());
+            tokio::task::spawn_blocking(move || record_move(&c, &from, &to, item)).await?
         }
         Err(ProviderError::NotFound) => {
             ctx.state.delete_subtree(ctx.id(), &current.rel_path)?;
-            let l = ctx.local(to);
-            blocking(ctx, move |c| c.tree.detach(&l)).await?;
-            enqueue(ctx, &LocalOp::Upload { path: to.clone() })?;
-            Ok(())
+            let dst = ctx.local(to);
+            blocking(ctx, move |c| c.tree.detach(&dst)).await?;
+            upload_anew(ctx, to).await
         }
-        Err(ProviderError::NameConflict) => {
-            ctx.wake_remote.notify_one();
-            Err(defer(
-                "target name exists remotely",
-                Duration::from_secs(15),
-            ))
-        }
+        Err(ProviderError::NameConflict) => Err(name_taken(ctx, to)),
         Err(e) => Err(e).context("move"),
     }
+}
+
+/// Local moves the cloud doesn't know about, as (recorded path, path on disk).
+#[derive(Default)]
+pub(crate) struct Moves(Vec<(RelPath, RelPath)>);
+
+impl Moves {
+    /// Where something recorded at `path` is on disk, if a move covers it.
+    pub fn destination(&self, path: &RelPath) -> Option<RelPath> {
+        // Its own, or that of the nearest folder it is in.
+        self.0
+            .iter()
+            .filter(|(recorded, _)| path.starts_with(recorded))
+            .max_by_key(|(recorded, _)| recorded.depth())
+            .and_then(|(recorded, now)| path.rebase(recorded, now))
+    }
+
+    fn add(&mut self, recorded: RelPath, to: RelPath) {
+        self.0.retain(|(r, _)| *r != recorded);
+        let from = self
+            .destination(&recorded)
+            .unwrap_or_else(|| recorded.clone());
+        // What was moved into it before goes along, unless something else had taken its
+        // place by then.
+        if !self.0.iter().any(|(_, now)| *now == from) {
+            for (_, now) in &mut self.0 {
+                if let Some(p) = now.rebase(&from, &to) {
+                    *now = p;
+                }
+            }
+        }
+        self.0.push((recorded, to));
+    }
+}
+
+fn moves_in(ctx: &RootContext, states: &[OpState]) -> anyhow::Result<Moves> {
+    let mut ops = Vec::new();
+    for state in states {
+        ops.extend(ctx.state.ops_in(ctx.id(), "move", *state)?);
+    }
+    ops.sort_by_key(|rec| rec.id);
+    let mut moves = Moves::default();
+    for rec in ops {
+        if let Ok(LocalOp::Move { id, to }) = serde_json::from_str(&rec.payload)
+            && let Some(item) = ctx.state.item(ctx.id(), &id)?
+            && item.rel_path != to
+        {
+            moves.add(item.rel_path, to);
+        }
+    }
+    Ok(moves)
+}
+
+pub(crate) fn pending_moves(ctx: &RootContext) -> anyhow::Result<Moves> {
+    moves_in(ctx, &[OpState::Failed, OpState::Pending])
+}
+
+/// Moves the cloud refused for good, which the user has not undone.
+pub(crate) fn refused_moves(ctx: &RootContext) -> anyhow::Result<Moves> {
+    moves_in(ctx, &[OpState::Failed])
+}
+
+/// Undo held deletes: forget the items, so a full listing brings them back.
+pub fn discard_held(state: &StateStore) -> anyhow::Result<usize> {
+    for rec in state.ops(None)? {
+        if rec.state == OpState::Held
+            && let Ok(LocalOp::Delete { id, .. }) = serde_json::from_str(&rec.payload)
+            && let Some(item) = state.item(&rec.root_id, &id)?
+        {
+            forget(state, &item)?;
+            state.set_cursor(&rec.root_id, None)?;
+        }
+    }
+    Ok(state.discard_held_ops(None)?)
+}
+
+/// Drop the item, with everything in it, from the records only.
+fn forget(state: &StateStore, item: &ItemRecord) -> anyhow::Result<()> {
+    if item.is_dir {
+        state.delete_subtree(&item.root_id, &item.rel_path)?;
+    }
+    Ok(state.delete_item(&item.root_id, &item.remote_id)?)
+}
+
+/// The cloud's newer version of `item` is to come back, but the user moved another item
+/// over it: neither would ever get the name.
+fn clear_for_download(ctx: &RootContext, item: &ItemRecord) -> anyhow::Result<()> {
+    let _guard = ctx.lock_tree();
+    let st = ctx.tree.state(&ctx.local(&item.rel_path))?;
+    let Some(other) = st.as_ref().and_then(crate::decide::identity) else {
+        return Ok(());
+    };
+    if other != item.remote_id
+        && let Some(other) = ctx.state.item(ctx.id(), &other)?
+        && other.rel_path.key() != item.rel_path.key()
+    {
+        crate::remote::move_aside(ctx, &item.rel_path, Some(&item.remote_id))?;
+    }
+    Ok(())
 }
 
 async fn delete(ctx: &Arc<RootContext>, id: &RemoteItemId, path: &RelPath) -> anyhow::Result<()> {
@@ -740,14 +1387,21 @@ async fn delete(ctx: &Arc<RootContext>, id: &RemoteItemId, path: &RelPath) -> an
     let Some(current) = ctx.state.item(ctx.id(), id)? else {
         return Ok(());
     };
-    let (here, there) = (ctx.local(path), ctx.local(&current.rel_path));
+    let mut places = vec![ctx.local(path), ctx.local(&current.rel_path)];
+    let was_moved = pending_moves(ctx)?.destination(&current.rel_path);
+    places.extend(was_moved.as_ref().map(|p| ctx.local(p)));
     let wanted = id.as_str().as_bytes().to_vec();
+    let is_file = !current.is_dir;
     let still_exists = blocking(ctx, move |c| {
-        for p in [&here, &there] {
-            if let Some(st) = c.tree.state(p)?
-                && st.identity() == Some(wanted.as_slice())
-            {
-                return Ok(true);
+        for p in &places {
+            if let Some(st) = c.tree.state(p)? {
+                match st.identity() {
+                    Some(i) if i == wanted => return Ok(true),
+                    // Deleted and written anew (how some apps save): the upload of the
+                    // new content replaces the item's.
+                    None if is_file && !st.is_dir => return Ok(true),
+                    _ => {}
+                }
             }
         }
         Ok(false)
@@ -756,7 +1410,49 @@ async fn delete(ctx: &Arc<RootContext>, id: &RemoteItemId, path: &RelPath) -> an
     if still_exists {
         return Ok(());
     }
-    ctx.provider.delete(id).await.context("delete")?;
+    // Moved once, and then on to somewhere we haven't heard of yet?
+    if was_moved.is_some()
+        && let Some(to) = moved_to(ctx, &current).await?
+    {
+        enqueue_found_move(ctx, id, &to)?;
+        return Ok(());
+    }
+    let item = current.clone();
+    if blocking(ctx, move |c| crate::local::respelled(c, &item)).await? {
+        let _ = ctx
+            .events
+            .send(LocalEvent::Changed(vec![ctx.local(&current.rel_path)]));
+        return Ok(());
+    }
+    if is_file {
+        // Edited in the cloud since? That beats the deletion.
+        let gone = id.clone();
+        if blocking(ctx, move |c| c.tree.awaits_download(&gone)).await? {
+            let (c, item) = (ctx.clone(), current.clone());
+            tokio::task::spawn_blocking(move || clear_for_download(&c, &item)).await??;
+            return crate::download::fetch(ctx, id, &current.rel_path);
+        }
+        // Even if the poller is yet to bring it.
+        match ctx.provider.item(id).await {
+            Ok(now) if now.content_differs(&current.to_remote()) => {
+                ctx.wake_remote.notify_one();
+                return Err(defer(
+                    "changed in the cloud meanwhile",
+                    Duration::from_secs(5),
+                ));
+            }
+            Ok(_) | Err(ProviderError::NotFound) => {}
+            Err(e) => return Err(e).context("delete"),
+        }
+    }
+    if let Err(e) = ctx.provider.delete(id).await {
+        if matches!(e, ProviderError::Forbidden(_)) {
+            // Somebody else's: it comes back.
+            forget(&ctx.state, &current)?;
+            crate::remote::Relist::now(ctx)?;
+        }
+        return Err(e).context("delete");
+    }
     if current.is_dir {
         ctx.state.delete_subtree(ctx.id(), &current.rel_path)?;
     }

@@ -1,7 +1,10 @@
 //! Pure planning of remote → local changes. No I/O: given the last-synced state and a
 //! batch of remote changes, decide what has to happen locally and in which order.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use holo_core::{RelPath, RemoteItem, RemoteItemId, ignore_rules::IgnoreRules, naming};
 use holo_state::ItemRecord;
@@ -28,21 +31,133 @@ pub enum RemoteAction {
 }
 
 impl RemoteAction {
-    fn sort_key(&self) -> (u8, isize) {
+    fn sort_key(&self) -> (u8, isize, u8) {
         match self {
-            // Creates/changes shallow-first so parents exist before children.
-            Self::Create { path, .. } => (0, path.depth() as isize),
-            Self::Change { to, .. } => (0, to.depth() as isize),
+            // Creates/changes shallow-first so parents exist before children; changes
+            // first, so a renamed item is out of the way of a new one with its old name.
+            Self::Change { to, .. } => (0, to.depth() as isize, 0),
+            Self::Create { path, .. } => (0, path.depth() as isize, 1),
             // Deletes deepest-first.
-            Self::Delete { path, .. } => (1, -(path.depth() as isize)),
-            Self::Forget { .. } => (2, 0),
+            Self::Delete { path, .. } => (1, -(path.depth() as isize), 0),
+            Self::Forget { .. } => (2, 0, 0),
         }
     }
 }
 
 struct Node<'a> {
     parent: Option<&'a RemoteItemId>,
-    name: &'a str,
+    /// Name on this machine.
+    name: Cow<'a, str>,
+}
+
+type View<'a> = HashMap<&'a RemoteItemId, Node<'a>>;
+
+/// The remote tree after applying a batch, with every item's local name.
+///
+/// Local names differ from remote ones when those aren't valid here, or when siblings
+/// would collide (Google Drive allows equal names; ours are case-insensitive). An item
+/// whose remote name and parent didn't change always keeps the local name it has.
+/// `full`: known items missing from `latest` are gone.
+fn view_after<'a>(
+    known: &'a HashMap<RemoteItemId, ItemRecord>,
+    latest: &HashMap<&'a RemoteItemId, &'a RemoteItem>,
+    full: bool,
+) -> View<'a> {
+    let mut view: View<'a> = HashMap::with_capacity(known.len() + latest.len());
+    let mut renamed: Vec<&'a RemoteItem> = Vec::new();
+    for r in known.values() {
+        let keeps_name = match latest.get(&r.remote_id) {
+            None if full => continue,
+            None => true,
+            Some(i) if i.deleted => continue,
+            Some(i) => i.name == r.name && i.parent_id == r.parent_id,
+        };
+        if keeps_name {
+            view.insert(
+                &r.remote_id,
+                Node {
+                    parent: r.parent_id.as_ref(),
+                    name: Cow::Borrowed(r.rel_path.name()),
+                },
+            );
+        }
+    }
+    for (id, item) in latest {
+        if !item.deleted && !view.contains_key(id) {
+            renamed.push(item);
+        }
+    }
+    renamed.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let parents: HashSet<_> = renamed
+        .iter()
+        .filter_map(|i| i.parent_id.as_ref())
+        .collect();
+    let mut taken: HashSet<(&RemoteItemId, String)> = view
+        .values()
+        .filter_map(|n| Some((n.parent?, &n.name)))
+        .filter(|(p, _)| parents.contains(p))
+        .map(|(p, name)| (p, naming::name_key(name)))
+        .collect();
+    for item in renamed {
+        let mut name = naming::local_name(&item.name);
+        if let Some(p) = &item.parent_id
+            && !taken.insert((p, naming::name_key(&name)))
+        {
+            name = naming::duplicate_name(&name, item.id.as_str());
+            taken.insert((p, naming::name_key(&name)));
+        }
+        view.insert(
+            &item.id,
+            Node {
+                parent: item.parent_id.as_ref(),
+                name: Cow::Owned(name),
+            },
+        );
+    }
+    view
+}
+
+/// Last occurrence of an id wins.
+fn latest_of(changes: &[RemoteItem]) -> HashMap<&RemoteItemId, &RemoteItem> {
+    changes.iter().map(|c| (&c.id, c)).collect()
+}
+
+/// Folders of `changes` that are new inside the root, topmost only. Their contents may
+/// not be in `changes`: a drive-wide feed reports a folder moved (or restored) into the
+/// root, but not what is in it. `listed`: how many of `changes`, from the start, are a
+/// complete listing. The contents of the folders in it are in it, too.
+pub fn new_folders(
+    root_id: &RemoteItemId,
+    known: &HashMap<RemoteItemId, ItemRecord>,
+    changes: &[RemoteItem],
+    listed: Option<usize>,
+    ignore: &IgnoreRules,
+) -> Vec<RemoteItemId> {
+    let latest = latest_of(changes);
+    let view = view_after(known, &latest, false);
+    let mut cache = HashMap::new();
+    let listed: Option<HashSet<_>> = listed.map(|n| changes[..n].iter().map(|c| &c.id).collect());
+    let is_new = |id: &RemoteItemId| {
+        id != root_id
+            && match &listed {
+                // Not even a known one: it may have moved from where the listing hadn't
+                // been yet to where it had.
+                Some(listed) => !listed.contains(id),
+                None => !known.contains_key(id),
+            }
+    };
+    let mut out: Vec<RemoteItemId> = latest
+        .values()
+        .filter(|i| i.is_dir() && !i.deleted && is_new(&i.id))
+        .filter(|i| !i.parent_id.as_ref().is_some_and(is_new))
+        .filter(|i| {
+            path_of(&i.id, root_id, &view, &mut cache).is_some_and(|p| !ignore.is_ignored(&p, true))
+        })
+        .map(|i| i.id.clone())
+        .collect();
+    out.sort();
+    out
 }
 
 /// `known`: last-synced items of the root. `changes`: remote items from the change
@@ -55,38 +170,8 @@ pub fn plan(
     full: bool,
     ignore: &IgnoreRules,
 ) -> Vec<RemoteAction> {
-    // Last occurrence of an id wins.
-    let mut latest: HashMap<&RemoteItemId, &RemoteItem> = HashMap::new();
-    for c in changes {
-        latest.insert(&c.id, c);
-    }
-
-    // Tree view after applying the batch.
-    let mut view: HashMap<&RemoteItemId, Node<'_>> = known
-        .values()
-        .map(|r| {
-            (
-                &r.remote_id,
-                Node {
-                    parent: r.parent_id.as_ref(),
-                    name: &r.name,
-                },
-            )
-        })
-        .collect();
-    for (id, item) in &latest {
-        if item.deleted {
-            view.remove(id);
-        } else {
-            view.insert(
-                id,
-                Node {
-                    parent: item.parent_id.as_ref(),
-                    name: &item.name,
-                },
-            );
-        }
-    }
+    let latest = latest_of(changes);
+    let view = view_after(known, &latest, full);
 
     let mut cache: HashMap<RemoteItemId, Option<RelPath>> = HashMap::new();
     let mut actions = Vec::new();
@@ -170,7 +255,7 @@ pub fn plan(
 fn path_of(
     id: &RemoteItemId,
     root_id: &RemoteItemId,
-    view: &HashMap<&RemoteItemId, Node<'_>>,
+    view: &View<'_>,
     cache: &mut HashMap<RemoteItemId, Option<RelPath>>,
 ) -> Option<RelPath> {
     if id == root_id {
@@ -194,7 +279,7 @@ fn path_of(
         }
         match view.get(cur) {
             Some(node) => {
-                chain.push((cur, node.name));
+                chain.push((cur, node.name.as_ref()));
                 match node.parent {
                     Some(p) => cur = p,
                     None => break None,
@@ -205,7 +290,7 @@ fn path_of(
     };
     let mut path = base;
     for (cid, name) in chain.into_iter().rev() {
-        path = path.map(|p| p.join(&naming::sanitize_for_windows(name)));
+        path = path.map(|p| p.join(name));
         cache.insert(cid.clone(), path.clone());
     }
     path
