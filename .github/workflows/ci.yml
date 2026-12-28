@@ -11,7 +11,16 @@ concurrency:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: macos-latest
+          # The tray and window are for Windows; on Linux they would need GTK to build.
+          - os: ubuntu-latest
+            packages: --exclude holo-ui
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -19,5 +28,5 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace ${{ matrix.packages }} --all-targets -- -D warnings
+      - run: cargo test --workspace ${{ matrix.packages }}

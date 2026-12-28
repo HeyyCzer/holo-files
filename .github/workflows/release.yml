@@ -12,7 +12,37 @@ permissions:
   contents: write
 
 jobs:
+  # The command line for macOS and Linux.
+  unix:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-arm64
+          # The oldest one available: the binary needs its glibc or a later one.
+          - os: ubuntu-22.04
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p holo-cli
+      - name: Package
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          dir="holo-$v-${{ matrix.name }}"
+          mkdir "$dir"
+          cp target/release/holo README.md "$dir"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unix-${{ matrix.name }}
+          path: holo-*.tar.gz
+          if-no-files-found: error
+
   build:
+    needs: unix
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,6 +73,12 @@ jobs:
         shell: pwsh
         run: .\installer\build.ps1
 
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: unix-*
+          path: unix
+          merge-multiple: true
+
       - name: Package
         id: package
         shell: pwsh
@@ -54,13 +90,14 @@ jobs:
           Copy-Item target\release\holo.exe, target\release\holo-ui.exe $portable
           Compress-Archive -Path "$portable\*" -DestinationPath "$dist\holo-$v-windows-x64.zip" -Force
           Copy-Item target\release\holo.exe, target\release\holo-ui.exe $dist
+          Copy-Item unix\*.tar.gz $dist
           Get-ChildItem $dist | ForEach-Object {
               "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           } | Set-Content "$dist\SHA256SUMS.txt"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: holo-${{ steps.version.outputs.version }}-windows-x64
+          name: holo-${{ steps.version.outputs.version }}
           path: dist/*
 
       - name: Release notes
@@ -86,6 +123,8 @@ jobs:
           | ``holo-setup-$v.exe`` | **Installer** (recommended). Per-user, no admin: adds ``holo`` to PATH, Start menu entry, optional tray at logon, clean upgrades. |
           | ``holo-$v-windows-x64.zip`` | **Portable**: ``holo.exe`` + ``holo-ui.exe``. Unzip anywhere; keep both in the same folder. |
           | ``holo.exe`` / ``holo-ui.exe`` | Bare executables (CLI / tray + window). ``holo-ui.exe`` needs ``holo.exe`` next to it. |
+          | ``holo-$v-macos-arm64.tar.gz`` | macOS on Apple silicon: the ``holo`` command (no tray or window). |
+          | ``holo-$v-linux-x64.tar.gz`` | Linux x86-64: the ``holo`` command (no tray or window). |
           | ``SHA256SUMS.txt`` | Checksums. |
           "@
           $body | Set-Content -Encoding utf8 release-notes.md
