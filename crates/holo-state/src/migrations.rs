@@ -77,6 +77,29 @@ const MIGRATIONS: &[&str] = &[
         SELECT MIN(id) FROM ops WHERE state = 'pending' GROUP BY root_id, kind, payload);
     CREATE INDEX ops_by_payload ON ops(root_id, kind, payload);
     "#,
+    // v4: what a mirror (macOS/Linux) knows about the file on disk behind each item,
+    // the role placeholders play on Windows. A row only means something together with
+    // its item, so it goes away with it.
+    r#"
+    CREATE TABLE local_files(
+        root_id   TEXT NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+        remote_id TEXT NOT NULL,
+        file_id   INTEGER,
+        birth_ns  INTEGER,
+        size      INTEGER NOT NULL DEFAULT 0,
+        mtime_ns  INTEGER NOT NULL DEFAULT 0,
+        ctime_ns  INTEGER NOT NULL DEFAULT 0,
+        edited    INTEGER NOT NULL DEFAULT 0,
+        pending   INTEGER NOT NULL,
+        PRIMARY KEY(root_id, remote_id)
+    );
+    CREATE INDEX local_files_by_file ON local_files(root_id, file_id);
+    CREATE TRIGGER local_files_follow_items AFTER DELETE ON items BEGIN
+        DELETE FROM local_files WHERE root_id = OLD.root_id AND remote_id = OLD.remote_id;
+    END;
+    -- Finds the few other ops among possibly 100k queued downloads (see `due_ops`).
+    CREATE INDEX ops_before_downloads ON ops(root_id, state, id) WHERE kind <> 'download';
+    "#,
 ];
 
 pub fn apply(conn: &Connection) -> rusqlite::Result<()> {

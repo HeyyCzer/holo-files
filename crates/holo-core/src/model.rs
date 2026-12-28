@@ -203,4 +203,8 @@ pub struct Capabilities {
     pub scoped_changes: bool,
     /// Whether two siblings may share a name (Google Drive allows it, Windows does not).
     pub allows_duplicate_names: bool,
+    /// Whether `changes(folder, None)` lists exactly what is below `folder`. When changes
+    /// aren't scoped, a folder moved into a root arrives without its contents, and this
+    /// is how the engine gets them.
+    pub lists_subtree: bool,
 }

@@ -219,11 +219,14 @@ impl StateStore {
         })
     }
 
+    /// Case-insensitive; prefers the exact spelling if several items match.
     pub fn item_by_path(&self, root_id: &str, path: &RelPath) -> StateResult<Option<ItemRecord>> {
         self.with(|c| {
             c.query_row(
-                &format!("{ITEM_SELECT} WHERE root_id = ?1 AND rel_key = ?2"),
-                params![root_id, path.key()],
+                &format!(
+                    "{ITEM_SELECT} WHERE root_id = ?1 AND rel_key = ?2 ORDER BY rel_path = ?3 DESC LIMIT 1"
+                ),
+                params![root_id, path.key(), path.as_str()],
                 ItemRecord::from_row,
             )
             .optional()
@@ -291,6 +294,106 @@ impl StateStore {
         self.transaction(|tx| tx.rebase_subtree(root_id, old, new))
     }
 
+    // ------------------------------------------------------------- local files
+
+    pub fn set_local_file(
+        &self,
+        root_id: &str,
+        id: &RemoteItemId,
+        f: &LocalFile,
+    ) -> StateResult<()> {
+        self.with(|c| {
+            c.prepare_cached(
+                "INSERT INTO local_files(root_id, remote_id, file_id, birth_ns, size, mtime_ns, ctime_ns, edited, pending)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(root_id, remote_id) DO UPDATE SET
+                   file_id = excluded.file_id, birth_ns = excluded.birth_ns, size = excluded.size,
+                   mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, edited = excluded.edited,
+                   pending = excluded.pending",
+            )?
+            .execute(params![
+                root_id,
+                id.as_str(),
+                f.file_id.map(|v| v as i64),
+                f.birth_ns,
+                f.size as i64,
+                f.mtime_ns,
+                f.ctime_ns,
+                f.edited,
+                f.pending
+            ])
+            .map(|_| ())
+        })
+    }
+
+    pub fn delete_local_file(&self, root_id: &str, id: &RemoteItemId) -> StateResult<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM local_files WHERE root_id = ?1 AND remote_id = ?2",
+                params![root_id, id.as_str()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Items at `path` (case-insensitive, exact spelling first) that have a local file.
+    pub fn local_files_by_path(
+        &self,
+        root_id: &str,
+        path: &RelPath,
+    ) -> StateResult<Vec<(ItemRecord, LocalFile)>> {
+        self.local_files(
+            "i.root_id = ?1 AND i.rel_key = ?2 ORDER BY i.rel_path = ?3 DESC",
+            params![root_id, path.key(), path.as_str()],
+        )
+    }
+
+    /// Items whose local file has inode `file_id`.
+    pub fn local_files_by_file(
+        &self,
+        root_id: &str,
+        file_id: u64,
+    ) -> StateResult<Vec<(ItemRecord, LocalFile)>> {
+        self.local_files(
+            "f.root_id = ?1 AND f.file_id = ?2",
+            params![root_id, file_id as i64],
+        )
+    }
+
+    pub fn local_file(&self, root_id: &str, id: &RemoteItemId) -> StateResult<Option<LocalFile>> {
+        let mut rows = self.local_files(
+            "i.root_id = ?1 AND i.remote_id = ?2",
+            params![root_id, id.as_str()],
+        )?;
+        Ok(rows.pop().map(|(_, f)| f))
+    }
+
+    /// Items directly under the remote folder `parent` still to be downloaded.
+    pub fn pending_children(
+        &self,
+        root_id: &str,
+        parent: &RemoteItemId,
+    ) -> StateResult<Vec<(ItemRecord, LocalFile)>> {
+        self.local_files(
+            "i.root_id = ?1 AND i.parent_id = ?2 AND f.pending = 1",
+            params![root_id, parent.as_str()],
+        )
+    }
+
+    fn local_files(
+        &self,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> StateResult<Vec<(ItemRecord, LocalFile)>> {
+        self.with(|c| {
+            let mut s = c.prepare_cached(&format!("{LOCAL_SELECT} WHERE {filter}"))?;
+            s.query_map(params, |r| {
+                Ok((ItemRecord::from_row(r)?, LocalFile::from_row(r, 12)?))
+            })?
+            .collect()
+        })
+    }
+
     // --------------------------------------------------------------------- ops
 
     /// Add a pending op, or return the identical one already pending (it may be
@@ -313,6 +416,12 @@ impl StateStore {
                 )?;
                 return Ok(id);
             }
+            // A new attempt supersedes one that was given up.
+            c.execute(
+                "DELETE FROM ops WHERE root_id = ?1 AND kind = ?2 AND payload = ?3
+                   AND state = 'failed'",
+                params![root_id, kind, payload],
+            )?;
             c.execute(
                 "INSERT INTO ops(root_id, kind, payload, state, attempts, not_before, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 'pending', 0, 0, ?4, ?4)",
@@ -322,7 +431,8 @@ impl StateStore {
         })
     }
 
-    /// Add an op held until the user releases it (never merged with a pending one).
+    /// Add an op held until the user releases it, unless it already is (never merged
+    /// with a pending one).
     pub fn enqueue_held_op(
         &self,
         root_id: &str,
@@ -331,6 +441,17 @@ impl StateStore {
         reason: &str,
     ) -> StateResult<i64> {
         self.with(|c| {
+            let existing: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM ops WHERE root_id = ?1 AND kind = ?2 AND payload = ?3
+                       AND state = 'held' LIMIT 1",
+                    params![root_id, kind, payload],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                return Ok(id);
+            }
             let now = ms(Utc::now());
             c.execute(
                 "INSERT INTO ops(root_id, kind, payload, state, attempts, last_error, not_before, created_at, updated_at)
@@ -353,16 +474,33 @@ impl StateStore {
         })
     }
 
-    /// Runnable pending ops for the root, oldest first.
+    /// Runnable pending ops for the root, oldest first. Downloads come last: what the
+    /// user does must not wait for the whole cloud to arrive.
     pub fn due_ops(&self, root_id: &str, limit: usize) -> StateResult<Vec<OpRecord>> {
         self.with(|c| {
-            let mut s = c.prepare(&format!(
-                "{OP_SELECT} WHERE root_id = ?1 AND state = 'pending' AND not_before <= ?2 ORDER BY id LIMIT ?3"
-            ))?;
-            s.query_map(
-                params![root_id, ms(Utc::now()), limit as i64],
-                OpRecord::from_row,
-            )?
+            let now = ms(Utc::now());
+            let mut due: Vec<OpRecord> = Vec::new();
+            for kind in ["kind <> 'download'", "kind = 'download'"] {
+                let mut s = c.prepare_cached(&format!(
+                    "{OP_SELECT} WHERE root_id = ?1 AND state = 'pending' AND {kind}
+                       AND not_before <= ?2 ORDER BY id LIMIT ?3"
+                ))?;
+                let left = limit.saturating_sub(due.len()) as i64;
+                for op in s.query_map(params![root_id, now, left], OpRecord::from_row)? {
+                    due.push(op?);
+                }
+            }
+            Ok(due)
+        })
+    }
+
+    /// All ops of one kind in one state, due or not, oldest first.
+    pub fn ops_in(&self, root_id: &str, kind: &str, state: OpState) -> StateResult<Vec<OpRecord>> {
+        self.with(|c| {
+            c.prepare_cached(&format!(
+                "{OP_SELECT} WHERE root_id = ?1 AND kind = ?2 AND state = ?3 ORDER BY id"
+            ))?
+            .query_map(params![root_id, kind, state.as_str()], OpRecord::from_row)?
             .collect()
         })
     }
@@ -446,6 +584,18 @@ impl StateStore {
                 )?;
             }
             Ok(())
+        })
+    }
+
+    /// Run an op later, without counting that as a failed attempt.
+    pub fn defer_op(&self, id: i64, reason: &str, not_before: DateTime<Utc>) -> StateResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE ops SET last_error = ?2, not_before = ?3, updated_at = ?4, requeued = 0
+                   WHERE id = ?1",
+                params![id, reason, ms(not_before), ms(Utc::now())],
+            )
+            .map(|_| ())
         })
     }
 
@@ -626,6 +776,9 @@ fn escape_like(s: &str) -> String {
 
 const ROOT_SELECT: &str = "SELECT id, account_id, local_path, remote_root_id, remote_path, enabled, cursor, created_at FROM roots";
 const ITEM_SELECT: &str = "SELECT root_id, remote_id, parent_id, name, rel_path, is_dir, size, modified, etag, ctag, hash, synced_at FROM items";
+const LOCAL_SELECT: &str = "SELECT i.root_id, i.remote_id, i.parent_id, i.name, i.rel_path, i.is_dir, i.size, i.modified, i.etag, i.ctag, i.hash, i.synced_at,
+    f.file_id, f.birth_ns, f.size, f.mtime_ns, f.ctime_ns, f.edited, f.pending
+    FROM items i JOIN local_files f ON f.root_id = i.root_id AND f.remote_id = i.remote_id";
 const OP_SELECT: &str = "SELECT id, root_id, kind, payload, state, attempts, last_error, not_before, created_at FROM ops";
 
 #[cfg(test)]

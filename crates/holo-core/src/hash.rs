@@ -1,6 +1,7 @@
 //! Content hashing used to compare local files with remote hashes.
 
 use base64::Engine as _;
+use md5::Digest as _;
 
 use crate::model::{ContentHash, HashAlgo};
 
@@ -13,7 +14,28 @@ pub trait ContentHasher: Send {
 pub fn hasher_for(algo: HashAlgo) -> Option<Box<dyn ContentHasher>> {
     match algo {
         HashAlgo::QuickXor => Some(Box::new(QuickXorHash::new())),
+        HashAlgo::Md5 => Some(Box::new(Md5Hash(md5::Md5::new()))),
         _ => None,
+    }
+}
+
+/// Lowercase hex, as Google Drive reports it.
+struct Md5Hash(md5::Md5);
+
+impl ContentHasher for Md5Hash {
+    fn update(&mut self, data: &[u8]) {
+        md5::Digest::update(&mut self.0, data)
+    }
+    fn finish(self: Box<Self>) -> ContentHash {
+        ContentHash {
+            algo: HashAlgo::Md5,
+            value: self
+                .0
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        }
     }
 }
 
@@ -155,6 +177,14 @@ mod tests {
         let mut h = QuickXorHash::new();
         h.update(data);
         h.finalize_base64()
+    }
+
+    #[test]
+    fn md5_is_lowercase_hex() {
+        let mut h = hasher_for(HashAlgo::Md5).unwrap();
+        h.update(b"hello ");
+        h.update(b"world");
+        assert_eq!(h.finish().value, "5eb63bbbe01eeed093cb22bb8f5acdc3");
     }
 
     #[test]
