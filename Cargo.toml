@@ -16,6 +16,7 @@ holo-state = { path = "crates/holo-state" }
 holo-onedrive = { path = "crates/holo-onedrive" }
 holo-gdrive = { path = "crates/holo-gdrive" }
 holo-cfapi = { path = "crates/holo-cfapi" }
+holo-http = { path = "crates/holo-http" }
 holo-engine = { path = "crates/holo-engine" }
 
 anyhow = "1"
