@@ -1935,6 +1935,7 @@ dependencies = [
  "reqwest",
  "resvg 0.50.0",
  "rfd",
+ "semver",
  "serde_json",
  "sha2",
  "tracing",
