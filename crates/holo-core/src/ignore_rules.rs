@@ -8,6 +8,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
 
 use crate::{naming, path::RelPath};
 
@@ -30,14 +31,36 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     "~$*",
     "Thumbs.db",
     "desktop.ini",
+    ".DS_Store",
+    "._*",
+    ".fseventsd/",
+    ".Spotlight-V100/",
+    ".TemporaryItems/",
+    ".Trashes/",
+    ".Trash-*/",
 ];
 
 #[derive(Debug, Clone)]
 pub struct IgnoreRules {
     /// Defaults + config patterns, relative to the root.
     base: Gitignore,
+    base_text: String,
     /// `.holoignore` files by folder key (`RelPath::key`; "" is the root).
-    files: BTreeMap<String, (RelPath, Gitignore)>,
+    files: BTreeMap<String, RuleFile>,
+}
+
+#[derive(Debug, Clone)]
+struct RuleFile {
+    dir: RelPath,
+    rules: Gitignore,
+    text: String,
+}
+
+/// The text rules were made of, to notice what changed. See [`IgnoreRules::relaxed_since`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleTexts {
+    base: String,
+    files: BTreeMap<String, String>,
 }
 
 /// `./foo` means "relative to this folder" to most people; in gitignore syntax that is `/foo`.
@@ -59,13 +82,14 @@ impl IgnoreRules {
     /// Nested files are added later with [`IgnoreRules::set_file`].
     pub fn load(root: &Path, use_defaults: bool, extra: &[String]) -> Result<Self, String> {
         let defaults: &[&str] = if use_defaults { DEFAULT_PATTERNS } else { &[] };
+        let base: Vec<&str> = defaults
+            .iter()
+            .copied()
+            .chain(extra.iter().map(String::as_str))
+            .collect();
         let mut rules = Self {
-            base: build(
-                defaults
-                    .iter()
-                    .copied()
-                    .chain(extra.iter().map(String::as_str)),
-            )?,
+            base: build(base.iter().copied())?,
+            base_text: base.join("\n"),
             files: BTreeMap::new(),
         };
         let file = root.join(IGNORE_FILE);
@@ -109,6 +133,7 @@ impl IgnoreRules {
     pub fn from_patterns(patterns: &[&str]) -> Self {
         Self {
             base: build(patterns.iter().copied()).expect("static patterns"),
+            base_text: patterns.join("\n"),
             files: BTreeMap::new(),
         }
     }
@@ -116,14 +141,19 @@ impl IgnoreRules {
     pub fn none() -> Self {
         Self {
             base: Gitignore::empty(),
+            base_text: String::new(),
             files: BTreeMap::new(),
         }
     }
 
     /// Set (or replace) the rules of `<dir>/.holoignore`.
     pub fn set_file(&mut self, dir: &RelPath, contents: &str) -> Result<(), String> {
-        let gi = build(contents.lines())?;
-        self.files.insert(dir.key(), (dir.clone(), gi));
+        let file = RuleFile {
+            dir: dir.clone(),
+            rules: build(contents.lines())?,
+            text: contents.to_owned(),
+        };
+        self.files.insert(dir.key(), file);
         Ok(())
     }
 
@@ -134,7 +164,42 @@ impl IgnoreRules {
 
     /// Folders that have a `.holoignore` loaded.
     pub fn files(&self) -> impl Iterator<Item = &RelPath> {
-        self.files.values().map(|(d, _)| d)
+        self.files.values().map(|f| &f.dir)
+    }
+
+    pub fn texts(&self) -> RuleTexts {
+        RuleTexts {
+            base: self.base_text.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|(dir, f)| (dir.clone(), f.text.clone()))
+                .collect(),
+        }
+    }
+
+    /// Whether something ignored under the rules `old` may not be any more: a pattern was
+    /// removed, or an exception added.
+    pub fn relaxed_since(&self, old: &RuleTexts) -> bool {
+        let relaxed = |old: &str, new: &str| {
+            let lines = |text: &str| -> Vec<String> {
+                text.lines()
+                    .map(|l| l.trim().to_owned())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect()
+            };
+            let (old, new) = (lines(old), lines(new));
+            old.iter().any(|l| !l.starts_with('!') && !new.contains(l))
+                || new.iter().any(|l| l.starts_with('!') && !old.contains(l))
+        };
+        let text = |dir: &String| self.files.get(dir).map_or("", |f| f.text.as_str());
+        let before = |dir: &String| old.files.get(dir).map_or("", String::as_str);
+        relaxed(&old.base, &self.base_text)
+            || self
+                .files
+                .keys()
+                .chain(old.files.keys())
+                .any(|dir| relaxed(before(dir), text(dir)))
     }
 
     /// Whether `path` (or any parent folder) is ignored. Transient editor files always are.
@@ -148,9 +213,9 @@ impl IgnoreRules {
         // Deepest `.holoignore` first; the first one with an opinion wins.
         let mut dir = path.parent();
         while let Some(d) = dir {
-            if let Some((_, gi)) = self.files.get(&d.key()) {
+            if let Some(f) = self.files.get(&d.key()) {
                 let rel = path.as_str()[d.as_str().len()..].trim_start_matches('/');
-                let m = gi.matched_path_or_any_parents(Path::new(rel), is_dir);
+                let m = f.rules.matched_path_or_any_parents(Path::new(rel), is_dir);
                 if m.is_ignore() {
                     return true;
                 }
@@ -183,6 +248,26 @@ mod tests {
         assert!(r.is_ignored(&p("~$report.docx"), false));
         assert!(!r.is_ignored(&p("docs/build.md"), false));
         assert!(!r.is_ignored(&p("src/main.rs"), false));
+    }
+
+    #[test]
+    fn relaxed_rules_are_noticed() {
+        let mut r = IgnoreRules::none();
+        r.set_file(&p("a"), "*.log\n!keep.log\n").unwrap();
+        let old = r.texts();
+        assert!(!r.relaxed_since(&old));
+        // Stricter, reordered or commented: nothing new to sync.
+        r.set_file(&p("a"), "# why\n!keep.log\n*.log\n*.bak\n")
+            .unwrap();
+        r.set_file(&p("b"), "*.o\n").unwrap();
+        assert!(!r.relaxed_since(&old));
+        r.set_file(&p("a"), "*.log\n!keep.log\n!other.log\n")
+            .unwrap();
+        assert!(r.relaxed_since(&old));
+        r.set_file(&p("a"), "!keep.log").unwrap();
+        assert!(r.relaxed_since(&old));
+        r.remove_file(&p("a"));
+        assert!(r.relaxed_since(&old));
     }
 
     #[test]

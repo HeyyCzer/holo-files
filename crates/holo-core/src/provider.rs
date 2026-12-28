@@ -63,7 +63,12 @@ pub trait CloudProvider: Send + Sync {
 
     async fn item(&self, id: &RemoteItemId) -> ProviderResult<RemoteItem>;
 
-    /// Page through changes below `scope`. `cursor == None` starts a full enumeration.
+    /// The child of `parent` called `name` (`NotFound` if there is none). If the service
+    /// allows several, always the same one.
+    async fn child(&self, parent: &RemoteItemId, name: &str) -> ProviderResult<RemoteItem>;
+
+    /// Page through changes below `scope`. `cursor == None` starts a full enumeration,
+    /// which must be complete or fail: whatever it misses is taken for deleted.
     /// Returns `ResyncRequired` when the cursor expired.
     async fn changes(
         &self,
