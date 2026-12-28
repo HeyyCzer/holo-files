@@ -1826,8 +1826,20 @@ name = "holo-gdrive"
 version = "0.1.7"
 dependencies = [
  "async-trait",
+ "bytes",
+ "chrono",
+ "futures",
  "holo-auth",
  "holo-core",
+ "holo-http",
+ "rand",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
