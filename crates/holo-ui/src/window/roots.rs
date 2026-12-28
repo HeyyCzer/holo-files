@@ -295,7 +295,7 @@ fn add_form(app: &mut App, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut f.local)
-                            .hint_text(r"D:\OneDrive\Documentos")
+                            .hint_text(r"D:\Nuvem\Documentos")
                             .desired_width(320.0),
                     );
                     let picking = f.picker.is_some();
@@ -319,7 +319,7 @@ fn add_form(app: &mut App, ui: &mut egui::Ui) {
                 ui.vertical(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut f.remote)
-                            .hint_text("/Documentos   (vazio = OneDrive inteiro)")
+                            .hint_text("/Documentos   (vazio = nuvem inteira)")
                             .desired_width(320.0),
                     );
                     ui.checkbox(
@@ -350,7 +350,7 @@ fn add_form(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             widgets::warning(
                 ui,
-                "Você vai sincronizar o OneDrive inteiro. Recomendado começar com uma pasta de teste (ex.: /holo-teste).",
+                "Você vai sincronizar a nuvem inteira. Recomendado começar com uma pasta de teste (ex.: /holo-teste).",
             );
         }
         if !daemon {
@@ -456,7 +456,7 @@ fn confirm_add(app: &mut App, ctx: &egui::Context) {
         if remote == "/" {
             widgets::warning(
                 ui,
-                "O OneDrive inteiro aparecerá nesta pasta. A primeira listagem pode demorar em drives grandes.",
+                "A nuvem inteira aparecerá nesta pasta. A primeira listagem pode demorar em drives grandes.",
             );
             ui.add_space(4.0);
         }

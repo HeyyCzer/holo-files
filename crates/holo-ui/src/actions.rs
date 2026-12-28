@@ -230,7 +230,7 @@ pub fn reveal(path: &Path) {
 
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
-    let _ = hidden(Command::new("rundll32").args(["url.dll,FileProtocolHandler", url])).spawn();
+    let _ = holo_cli::platform::open_browser(url);
 }
 
 /// Native "choose folder" dialog (blocks this thread while open).
@@ -252,7 +252,7 @@ pub fn release_held(ctx: &Ctx) -> anyhow::Result<usize> {
 }
 
 pub fn discard_held(ctx: &Ctx) -> anyhow::Result<usize> {
-    Ok(ctx.state.discard_held_ops(None)?)
+    holo_engine::ops::discard_held(&ctx.state)
 }
 
 pub fn retry_failed(ctx: &Ctx) -> anyhow::Result<usize> {

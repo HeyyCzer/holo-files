@@ -4,11 +4,17 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use holo_core::ProviderKind;
 
+use holo_cli::config::GoogleDriveConfig;
+
 use super::{After, App, Page, Tone, icons::Icon, theme, widgets};
 use crate::actions;
 
 const AZURE_APPS: &str =
     "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade";
+const GOOGLE_PROJECT: &str = "https://console.cloud.google.com/projectcreate";
+const GOOGLE_DRIVE_API: &str = "https://console.cloud.google.com/apis/library/drive.googleapis.com";
+const GOOGLE_AUDIENCE: &str = "https://console.cloud.google.com/auth/audience";
+const GOOGLE_CLIENTS: &str = "https://console.cloud.google.com/auth/clients";
 const REDIRECT_URI: &str = "http://localhost";
 const SCOPES: [&str; 3] = ["Files.ReadWrite", "User.Read", "offline_access"];
 
@@ -37,6 +43,10 @@ enum Step {
 #[derive(Default)]
 struct Wizard {
     step: Step,
+    /// Chosen in the first step.
+    google: bool,
+    google_id: String,
+    google_secret: String,
     /// Editing the client id (pre-filled from the config).
     client_id: String,
     tenant: Tenant,
@@ -95,6 +105,54 @@ pub fn valid_client_id(s: &str) -> bool {
             .iter()
             .zip([8, 4, 4, 4, 12])
             .all(|(g, n)| g.len() == n && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// OAuth clients of the Google Cloud console.
+pub fn valid_google_client_id(s: &str) -> bool {
+    s.trim()
+        .strip_suffix(".apps.googleusercontent.com")
+        .is_some_and(|id| !id.is_empty())
+}
+
+pub fn gdrive_config(client_id: &str, secret: &str) -> GoogleDriveConfig {
+    GoogleDriveConfig {
+        client_id: client_id.trim().to_owned(),
+        client_secret: Some(secret.trim().to_owned()).filter(|s| !s.is_empty()),
+    }
+}
+
+/// Google client id + secret fields (also used on the settings page).
+pub fn gdrive_fields(ui: &mut egui::Ui, client_id: &mut String, secret: &mut String) {
+    egui::Grid::new(ui.scope_id().with("gdrive-fields"))
+        .num_columns(2)
+        .spacing([14.0, 10.0])
+        .show(ui, |ui| {
+            ui.label("Client ID");
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(client_id)
+                        .hint_text("000000000000-xxxxxxxx.apps.googleusercontent.com")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(340.0),
+                );
+                if !client_id.trim().is_empty() && !valid_google_client_id(client_id) {
+                    ui.label(
+                        RichText::new("Deve terminar em .apps.googleusercontent.com")
+                            .small()
+                            .color(theme::DANGER),
+                    );
+                }
+            });
+            ui.end_row();
+            ui.label("Client secret");
+            ui.add(
+                egui::TextEdit::singleline(secret)
+                    .hint_text("GOCSPX-…")
+                    .password(true)
+                    .desired_width(340.0),
+            );
+            ui.end_row();
+        });
 }
 
 /// Client id + tenant fields (also used on the settings page).
@@ -261,49 +319,32 @@ fn provider_badge(ui: &mut egui::Ui, kind: ProviderKind) {
 }
 
 /// Big selectable provider tile.
-fn provider_tile(ui: &mut egui::Ui, enabled: bool, name: &str, note: &str, color: Color32) -> bool {
+fn provider_tile(ui: &mut egui::Ui, name: &str, note: &str, color: Color32) -> bool {
     let frame = egui::Frame::new()
-        .fill(if enabled { theme::CARD_HI } else { theme::CARD })
-        .stroke(Stroke::new(
-            1.0,
-            if enabled {
-                color.linear_multiply(0.6)
-            } else {
-                theme::BORDER
-            },
-        ))
+        .fill(theme::CARD_HI)
+        .stroke(Stroke::new(1.0, color.linear_multiply(0.6)))
         .corner_radius(CornerRadius::same(theme::RADIUS + 2))
         .inner_margin(Margin::same(16));
-    let resp = ui
-        .add_enabled_ui(enabled, |ui| {
-            frame
-                .show(ui, |ui| {
-                    ui.set_width(220.0);
-                    ui.vertical(|ui| {
-                        widgets::icon_badge(
-                            ui,
-                            Icon::Cloud,
-                            if enabled { color } else { theme::WEAK },
-                            40.0,
-                        );
-                        ui.label(RichText::new(name).size(16.0).strong());
-                        ui.label(RichText::new(note).small().color(theme::WEAK));
-                    });
-                })
-                .response
+    let resp = frame
+        .show(ui, |ui| {
+            ui.set_width(220.0);
+            ui.vertical(|ui| {
+                widgets::icon_badge(ui, Icon::Cloud, color, 40.0);
+                ui.label(RichText::new(name).size(16.0).strong());
+                ui.label(RichText::new(note).small().color(theme::WEAK));
+            });
         })
-        .inner;
-    let resp = resp.interact(egui::Sense::click());
-    enabled
-        && resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
+        .response;
+    resp.interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn wizard(app: &mut App, ui: &mut egui::Ui) {
     let busy = app.busy();
     let cfg_client = app.ctx.cfg.onedrive.client_id.trim().to_owned();
     let cfg_tenant = app.ctx.cfg.onedrive.tenant.clone();
+    let cfg_google = app.ctx.cfg.gdrive.clone();
     let Some(w) = app.accounts_ui.wizard.as_mut() else {
         return;
     };
@@ -311,8 +352,15 @@ fn wizard(app: &mut App, ui: &mut egui::Ui) {
         w.loaded = true;
         w.client_id = cfg_client.clone();
         (w.tenant, w.tenant_custom) = Tenant::from_config(cfg_tenant.as_deref());
-        w.show_guide = cfg_client.is_empty();
+        w.google_id = cfg_google.client_id.trim().to_owned();
+        w.google_secret = cfg_google.client_secret.clone().unwrap_or_default();
     }
+    // The registration of the chosen service, if there is one already.
+    let configured = if w.google {
+        cfg_google.client_id.trim().to_owned()
+    } else {
+        cfg_client
+    };
 
     let mut close = false;
     let mut save_client = false;
@@ -359,31 +407,41 @@ fn wizard(app: &mut App, ui: &mut egui::Ui) {
             Step::Provider => {
                 ui.label("Qual serviço de nuvem você quer conectar?");
                 ui.add_space(6.0);
+                let mut chosen = None;
                 ui.horizontal(|ui| {
-                    if provider_tile(
-                        ui,
-                        true,
-                        "OneDrive",
-                        "Pessoal, trabalho ou escola",
-                        theme::BLUE,
-                    ) {
-                        w.step = Step::ClientId;
+                    if provider_tile(ui, "OneDrive", "Pessoal, trabalho ou escola", theme::BLUE) {
+                        chosen = Some(false);
                     }
                     ui.add_space(8.0);
-                    provider_tile(ui, false, "Google Drive", "Em breve", theme::MINT);
+                    if provider_tile(ui, "Google Drive", "Meu Drive", theme::MINT) {
+                        chosen = Some(true);
+                    }
                 });
+                if let Some(google) = chosen {
+                    w.google = google;
+                    w.error = None;
+                    w.show_guide = if google {
+                        cfg_google.client_id.trim().is_empty()
+                    } else {
+                        configured.is_empty()
+                    };
+                    w.step = Step::ClientId;
+                }
             }
             Step::ClientId => {
-                ui.label(
+                ui.label(if w.google {
+                    "O holo usa um cliente OAuth seu no Google Cloud (gratuito). \
+                     Você só precisa fazer isso uma vez."
+                } else {
                     "O holo usa um registro de aplicativo seu no Microsoft Entra ID (gratuito). \
-                     Você só precisa fazer isso uma vez.",
-                );
+                     Você só precisa fazer isso uma vez."
+                });
                 ui.add_space(6.0);
-                if !cfg_client.is_empty() && !w.show_guide {
+                if !configured.is_empty() && !w.show_guide {
                     widgets::callout(ui, theme::MINT, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("client_id já configurado:").color(theme::MINT));
-                            ui.label(RichText::new(&cfg_client).monospace());
+                            ui.label(RichText::new(&configured).monospace());
                         });
                     });
                     ui.add_space(8.0);
@@ -396,17 +454,24 @@ fn wizard(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                 } else {
-                    guide(ui);
-                    ui.add_space(10.0);
-                    widgets::section(ui, "Cole aqui o ID do aplicativo");
-                    onedrive_fields(ui, &mut w.client_id, &mut w.tenant, &mut w.tenant_custom);
+                    let valid = if w.google {
+                        google_guide(ui);
+                        ui.add_space(10.0);
+                        widgets::section(ui, "Cole aqui os dados do cliente");
+                        gdrive_fields(ui, &mut w.google_id, &mut w.google_secret);
+                        valid_google_client_id(&w.google_id) && !w.google_secret.trim().is_empty()
+                    } else {
+                        guide(ui);
+                        ui.add_space(10.0);
+                        widgets::section(ui, "Cole aqui o ID do aplicativo");
+                        onedrive_fields(ui, &mut w.client_id, &mut w.tenant, &mut w.tenant_custom);
+                        valid_client_id(&w.client_id)
+                            && (w.tenant != Tenant::Custom || !w.tenant_custom.trim().is_empty())
+                    };
                     if let Some(e) = &w.error {
                         ui.add_space(4.0);
                         widgets::danger(ui, e.clone());
                     }
-                    ui.add_space(10.0);
-                    let valid = valid_client_id(&w.client_id)
-                        && (w.tenant != Tenant::Custom || !w.tenant_custom.trim().is_empty());
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(valid, widgets::primary("Salvar e continuar"))
@@ -421,13 +486,21 @@ fn wizard(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             Step::SignIn => {
-                ui.label("Clique abaixo: o navegador abre na página de login da Microsoft.");
-                ui.label(
-                    RichText::new(
+                let (who, note) = if w.google {
+                    (
+                        "do Google",
+                        "Entre com a conta e marque a permissão de acesso ao Google Drive. Se aparecer \"O Google não verificou este app\", é o seu próprio: clique em Avançado e continue. Ao terminar, volte para esta janela.",
+                    )
+                } else {
+                    (
+                        "da Microsoft",
                         "Entre com a conta do OneDrive e aceite as permissões. Ao terminar, volte para esta janela.",
                     )
-                    .color(theme::WEAK),
-                );
+                };
+                ui.label(format!(
+                    "Clique abaixo: o navegador abre na página de login {who}."
+                ));
+                ui.label(RichText::new(note).color(theme::WEAK));
                 ui.add_space(8.0);
                 if busy {
                     widgets::callout(ui, theme::CYAN, |ui| {
@@ -448,11 +521,13 @@ fn wizard(app: &mut App, ui: &mut egui::Ui) {
                         widgets::danger(ui, e.clone());
                         ui.add_space(6.0);
                     }
+                    let button = if w.google {
+                        "Entrar com o Google"
+                    } else {
+                        "Entrar com a Microsoft"
+                    };
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(widgets::primary_icon(Icon::Login, "Entrar com a Microsoft"))
-                            .clicked()
-                        {
+                        if ui.add(widgets::primary_icon(Icon::Login, button)).clicked() {
                             login = true;
                         }
                         if ui.button("Voltar").clicked() {
@@ -473,15 +548,50 @@ fn wizard(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn step(ui: &mut egui::Ui, n: usize, add: &mut dyn FnMut(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        widgets::step_number(ui, n, false);
+        ui.vertical(|ui| add(ui));
+    });
+    ui.add_space(4.0);
+}
+
+fn google_guide(ui: &mut egui::Ui) {
+    widgets::section(ui, "Passo a passo: criar o cliente OAuth");
+    let link = |ui: &mut egui::Ui, text: &str, url: &str| {
+        if ui.add(widgets::button(Icon::External, text)).clicked() {
+            actions::open_url(url);
+        }
+    };
+    step(ui, 1, &mut |ui| {
+        ui.label("Crie um projeto no Google Cloud (qualquer nome, ex.: holo).");
+        link(ui, "Criar o projeto", GOOGLE_PROJECT);
+    });
+    step(ui, 2, &mut |ui| {
+        ui.label("Com o projeto selecionado, ative a Google Drive API (botão Ativar).");
+        link(ui, "Abrir a Google Drive API", GOOGLE_DRIVE_API);
+    });
+    step(ui, 3, &mut |ui| {
+        ui.label("Em Google Auth Platform, clique em Começar e preencha: nome do app, seu e-mail e público Externo.");
+        ui.label("Depois, em Público-alvo, clique em Publicar app.");
+        ui.label(
+            RichText::new("Sem publicar, o Google encerra o acesso a cada 7 dias e você precisa entrar de novo.")
+                .small()
+                .color(theme::WEAK),
+        );
+        link(ui, "Abrir o Público-alvo", GOOGLE_AUDIENCE);
+    });
+    step(ui, 4, &mut |ui| {
+        ui.label("Em Clientes, clique em Criar cliente e escolha o tipo \"App para computador\".");
+        link(ui, "Abrir os Clientes", GOOGLE_CLIENTS);
+    });
+    step(ui, 5, &mut |ui| {
+        ui.label("Copie o ID do cliente e a chave secreta (client secret) e cole abaixo. A chave só aparece na hora da criação.");
+    });
+}
+
 fn guide(ui: &mut egui::Ui) {
     widgets::section(ui, "Passo a passo: registrar o aplicativo");
-    let step = |ui: &mut egui::Ui, n: usize, add: &mut dyn FnMut(&mut egui::Ui)| {
-        ui.horizontal_top(|ui| {
-            widgets::step_number(ui, n, false);
-            ui.vertical(|ui| add(ui));
-        });
-        ui.add_space(4.0);
-    };
     step(ui, 1, &mut |ui| {
         ui.label("Abra \"App registrations\" no portal do Azure (entre com qualquer conta Microsoft) e clique em New registration.");
         if ui
@@ -528,25 +638,49 @@ fn save_client_id(app: &mut App) {
         return;
     };
     let mut cfg = app.ctx.cfg.clone();
-    cfg.onedrive.client_id = w.client_id.trim().to_owned();
-    cfg.onedrive.tenant = w.tenant.to_config(&w.tenant_custom);
+    // The daemon looks up a first registration by itself, but goes on using one it knows.
+    let replaced = !if w.google {
+        cfg.gdrive.client_id.trim().is_empty()
+    } else {
+        cfg.onedrive.client_id.trim().is_empty()
+    };
+    if w.google {
+        cfg.gdrive = gdrive_config(&w.google_id, &w.google_secret);
+    } else {
+        cfg.onedrive.client_id = w.client_id.trim().to_owned();
+        cfg.onedrive.tenant = w.tenant.to_config(&w.tenant_custom);
+    }
     match cfg.save(&app.ctx.paths) {
         Ok(()) => {
             w.error = None;
             w.show_guide = false;
             w.step = Step::SignIn;
             app.ctx.cfg = cfg;
-            app.settings.onedrive_from(&app.ctx.cfg);
-            app.say(Tone::Ok, "client_id salvo na configuração.");
+            app.settings.apps_from(&app.ctx.cfg);
+            if replaced {
+                app.settings.needs_restart();
+                app.say(
+                    Tone::Ok,
+                    "client_id salvo. Reinicie o daemon (em Configurações) para ele usar o novo.",
+                );
+            } else {
+                app.say(Tone::Ok, "client_id salvo na configuração.");
+            }
         }
         Err(e) => w.error = Some(format!("Não consegui salvar a configuração: {e:#}")),
     }
 }
 
 fn start_login(app: &mut App) {
-    if let Some(w) = app.accounts_ui.wizard.as_mut() {
-        w.error = None;
-    }
+    let Some(w) = app.accounts_ui.wizard.as_mut() else {
+        return;
+    };
+    w.error = None;
+    let provider = if w.google {
+        ProviderKind::GoogleDrive
+    } else {
+        ProviderKind::OneDrive
+    };
     let after: After = Box::new(|app, r| match r {
         Ok(_) => {
             app.accounts_ui.wizard = None;
@@ -564,7 +698,11 @@ fn start_login(app: &mut App) {
     });
     app.start_holo(
         "Aguardando o login no navegador…",
-        vec!["login".into(), "--provider".into(), "onedrive".into()],
+        vec![
+            "login".into(),
+            "--provider".into(),
+            provider.as_str().into(),
+        ],
         None,
         Some(after),
     );
@@ -615,6 +753,17 @@ mod tests {
         assert!(valid_client_id(" 1A2B3C4D-1234-5678-9ABC-0123456789AB "));
         assert!(!valid_client_id("1a2b3c4d-1234-5678-9abc"));
         assert!(!valid_client_id("zzzzzzzz-1234-5678-9abc-0123456789ab"));
+    }
+
+    #[test]
+    fn google_client_id_format() {
+        assert!(valid_google_client_id(
+            " 123-abc.apps.googleusercontent.com "
+        ));
+        assert!(!valid_google_client_id(".apps.googleusercontent.com"));
+        assert!(!valid_google_client_id(
+            "1a2b3c4d-1234-5678-9abc-0123456789ab"
+        ));
     }
 
     #[test]
