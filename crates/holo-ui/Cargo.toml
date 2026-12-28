@@ -25,7 +25,7 @@ sha2.workspace = true
 tracing.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence"] }
 tray-icon = "0.27"
-egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
