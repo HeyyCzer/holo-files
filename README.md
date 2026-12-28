@@ -5,14 +5,15 @@
 <h1 align="center">holo-files</h1>
 
 <p align="center">
-  A fast OneDrive client for Windows with native <b>Files On-Demand</b>,<br>
-  built to replace the official client without ever freezing Explorer.
+  A fast <b>OneDrive</b> and <b>Google Drive</b> client.<br>
+  On Windows with native <b>Files On-Demand</b>, without ever freezing Explorer;<br>
+  on macOS and Linux as a plain folder sync.
 </p>
 
 <p align="center">
   <a href="https://github.com/HeyyCzer/holo-files/actions/workflows/ci.yml"><img src="https://github.com/HeyyCzer/holo-files/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/HeyyCzer/holo-files/releases/latest"><img src="https://img.shields.io/github/v/release/HeyyCzer/holo-files?include_prereleases" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%20%7C%20Linux-0078d4" alt="Windows 10/11, macOS, Linux">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
 </p>
 
@@ -20,18 +21,27 @@
 
 ## Why
 
-- **Native placeholders** (Windows Cloud Filter API): files show up in Explorer, download only
+- **OneDrive and Google Drive** behind the same engine, with several accounts and folders at once.
+- **Native placeholders on Windows** (Cloud Filter API): files show up in Explorer, download only
   when opened, and Explorer gets *Always keep on this device* / *Free up space*.
 - **Explorer never waits on the network.** Rename/delete callbacks are approved immediately and
   queued; folder listings come from placeholders created ahead of time from the delta feed.
 - **Partial hydration** by byte range, with configurable read-ahead.
+- **macOS and Linux** keep a complete copy of the folder in ordinary files: no kernel extension,
+  no FUSE, nothing added to Finder or to your file manager.
 - **Dev-friendly defaults:** `node_modules/`, `.git/`, `target/`, `dist/`... are ignored in both
   directions, plus per-folder `.holoignore` files.
 - **Files held open for writing** by another program (logs, databases) wait locally without
   touching the network.
 - **Never overwrites silently:** conflicts become `name (conflict PC YYYY-MM-DD HHMMSS).ext`.
 - **Adaptive parallel uploads** that back off on HTTP 429/503 and when you're using the PC.
-- **Pluggable providers:** OneDrive is implemented; Google Drive is scaffolded.
+
+| | Windows | macOS / Linux |
+|---|---|---|
+| Files | on demand, or always kept | always all downloaded |
+| Shell integration | Explorer status and menus | none |
+| App | `holo` + tray and window (`holo-ui`) | `holo` (command line) |
+| Background | scheduled task | launchd agent / systemd user unit |
 
 ## Download
 
@@ -42,6 +52,11 @@ Grab the latest build from [**Releases**](https://github.com/HeyyCzer/holo-files
 | `holo-setup-<version>.exe` | **Recommended.** Per-user installer, no admin. Adds `holo` to your PATH, a Start menu entry, optional tray icon at logon, and handles upgrades. |
 | `holo-<version>-windows-x64.zip` | **Portable.** Unzip anywhere; keep `holo.exe` and `holo-ui.exe` in the same folder. |
 | `holo.exe` / `holo-ui.exe` | Bare executables (CLI / tray + status window). |
+| `holo-<version>-macos-arm64.tar.gz` | macOS on Apple silicon: the `holo` command. |
+| `holo-<version>-linux-x64.tar.gz` | Linux x86-64 (glibc 2.35 or later, OpenSSL 3): the `holo` command. |
+
+On macOS and Linux, unpack it and put `holo` somewhere in your PATH, e.g. `~/.local/bin`. The
+macOS binary isn't notarized; if macOS refuses to run it, `xattr -d com.apple.quarantine holo`.
 
 <details>
 <summary>What the installer does</summary>
@@ -60,17 +75,49 @@ where it left off).
 
 ## Quick start
 
-1. **Register an app** in the Azure Portal (*Entra ID → App registrations → New registration*):
-   - Supported accounts: *any organizational directory + personal Microsoft accounts*
-   - Platform: *Mobile and desktop applications*, redirect URI `http://localhost`
-   - *Allow public client flows*: **Yes**
-   - Delegated permissions: `Files.ReadWrite`, `User.Read`, `offline_access`
-2. Run `holo config` to see where `config.toml` lives, and put the *Application (client) ID*
-   in `[onedrive].client_id`.
-3. Sign in and add a folder:
+### 1. Register an app with your cloud service
+
+holo has no servers of its own: it signs in with an app registration that belongs to you. That
+is free and done once. Run `holo config` to see where `config.toml` lives.
+
+**OneDrive**, in the Azure Portal (*Entra ID → App registrations → New registration*):
+
+- Supported accounts: *any organizational directory + personal Microsoft accounts*
+- Platform: *Mobile and desktop applications*, redirect URI `http://localhost`
+- *Allow public client flows*: **Yes**
+- Delegated permissions: `Files.ReadWrite`, `User.Read`, `offline_access`
+
+```toml
+[onedrive]
+client_id = "1a2b3c4d-..."        # Application (client) ID
+```
+
+**Google Drive**, in the [Google Cloud console](https://console.cloud.google.com):
+
+- [Create a project](https://console.cloud.google.com/projectcreate) and enable the
+  [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) in it.
+- *Google Auth Platform*: fill in the app name and your e-mail, audience *External*. Then, under
+  [*Audience*](https://console.cloud.google.com/auth/audience), **publish the app**: while it is
+  in testing, Google ends every sign-in after 7 days.
+- [*Clients*](https://console.cloud.google.com/auth/clients) → *Create client*, type
+  **Desktop app**. Copy the client ID and the client secret (shown only once).
+
+```toml
+[gdrive]
+client_id = "000000000000-....apps.googleusercontent.com"
+client_secret = "GOCSPX-..."
+```
+
+When signing in, Google warns that it hasn't verified the app. It is your own: *Advanced →
+Continue*, and tick the box that gives access to Google Drive.
+
+### 2. Sign in and add a folder
+
+On Windows:
 
 ```powershell
-holo login                                                     # opens the browser
+holo login                                                     # OneDrive; opens the browser
+holo login --provider gdrive                                   # Google Drive
 holo add-root D:\OneDrive\Test --remote /holo-test --create    # --create: create the remote folder (and parents)
 holo run                                                       # foreground; Ctrl+C to stop
 holo service install                                           # or: run in the background at logon
@@ -78,6 +125,18 @@ holo service install --always                                  # servers: also w
 ```
 
 The same choice is in the app under *Configurações > Daemon em segundo plano*.
+
+On macOS and Linux:
+
+```sh
+holo login --provider gdrive                                   # or: holo login, for OneDrive
+holo add-root ~/Drive/Test --remote /holo-test --create
+holo run                                                       # foreground; Ctrl+C to stop
+holo service install                                           # or: run in the background at login
+holo service install --always                                  # Linux: from boot on, without a login
+```
+
+With more than one account, choose one with `--account <id>` (see `holo accounts`).
 
 > Start with a **test folder** (`--remote /holo-test`), not your whole drive.
 
@@ -95,9 +154,33 @@ holo remove-root D:\OneDrive\Test --yes
 holo --help                       # everything else
 ```
 
+### macOS and Linux
+
+A synced folder there is an ordinary folder that holds everything. Renames and moves are
+recognized, also those made while holo wasn't running. Everything works as on Windows, except
+what depends on files on demand (`pin`, `free`).
+
+- **`.holo/`** at the top of each synced folder tells that the drive it is on is mounted. Without
+  it nothing is synced, so an unplugged drive never looks like deleted files. Don't delete it.
+- **Permissions (macOS).** The first access to Documents, Desktop, Downloads or an external drive
+  makes macOS ask for permission. The background service asks separately from your terminal; if
+  nothing syncs, check *System Settings → Privacy & Security → Files and Folders*.
+- **Many folders (Linux).** Each folder needs an inotify watch. When the system runs out of them
+  the log says so and holo looks for changes every 5 minutes instead. To raise the limit:
+  `sudo sysctl fs.inotify.max_user_watches=1048576`.
+- **Without a desktop.** `holo login` prints the address to open and waits on a local port. From
+  another computer, forward the port at the end of `redirect_uri` in that address (after
+  `localhost%3A` or `127.0.0.1%3A`), e.g. `ssh -L 54321:localhost:54321 server`, and open the
+  address there.
+- **Data location (Linux).** `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are respected. The service keeps
+  the values they had at `holo service install`; run that again after changing them.
+- **Case.** Clouds don't tell `a.txt` from `A.txt` (or don't want both). On Linux, if a folder has
+  both, only the first is synced and the other shows up as a failed operation in `holo ops`.
+- **Tokens** are in a file only your user can read. On Windows they are encrypted with DPAPI.
+
 ### Tray and status window (`holo-ui`)
 
-`holo-ui.exe` puts an icon in the system tray that reflects the overall state:
+Windows only. `holo-ui.exe` puts an icon in the system tray that reflects the overall state:
 
 | | State |
 |---|---|
@@ -169,6 +252,7 @@ and the deepest `.holoignore` wins. `./x` is accepted as `/x` (this folder only)
 
 Creating, editing or deleting a `.holoignore` takes effect immediately (the daemon reloads it)
 and drops pending uploads that became ignored. Items already uploaded stay in the cloud.
+On macOS and Linux, a new folder that contains nothing but ignored files isn't created in the cloud.
 
 ### Parallel uploads (`[sync].concurrency`)
 
@@ -182,7 +266,7 @@ concurrency_max = 16
 In `auto` mode the number of simultaneous uploads is re-evaluated every 2 s:
 
 - **queue:** never more workers than pending operations;
-- **PC usage:** no keyboard/mouse for 5 min → max; in use → half; in use with CPU ≥ 75% → min; on battery → half;
+- **PC usage (Windows only):** no keyboard/mouse for 5 min → max; in use → half; in use with CPU ≥ 75% → min; on battery → half;
 - **server:** HTTP 429/503 → halve and hold for 30 s.
 
 It doubles until the first throttle, then +1 per cycle. `holo status --stream` shows the
@@ -190,27 +274,35 @@ current value and why.
 
 ## Data safety
 
-- Remote deletions go to the OneDrive recycle bin; hydrated local content of items deleted
-  remotely goes to `%LOCALAPPDATA%\holo\data\trash`.
+- Remote deletions go to the cloud's recycle bin; local content of items deleted remotely goes to
+  the `trash` folder in holo's data directory (`holo config` shows it).
 - A file edited locally and deleted remotely is **re-uploaded as new**, never discarded.
 - Deletions are re-checked before running (undoing a delete or a move doesn't delete remotely).
 - More than `mass_delete_threshold` deletions per minute are **held** until `holo ops release`.
-- Uploads use `If-Match` (eTag); if the remote changed, the local version becomes a conflict copy.
-- The file's `USN` prevents marking a file as synced if it was edited during the upload.
+- If the remote changed, the local version becomes a conflict copy. OneDrive checks that
+  atomically (`If-Match`). Google Drive has no such check, so holo compares versions right before
+  uploading; an edit made in the cloud in that instant remains in the file's version history.
+- A file edited during its own upload isn't marked as synced (its `USN` on Windows; size,
+  modification time and inode elsewhere).
+- On macOS and Linux, downloads are written aside, verified against the cloud's hash and then
+  swapped in, unless the file was edited meanwhile.
 
 ## Architecture
 
 ```
 crates/
-  holo-core      model, CloudProvider trait, RelPath, ignore rules, Windows names, QuickXorHash
-  holo-auth      generic OAuth 2.0 PKCE (loopback) + DPAPI-encrypted tokens
-  holo-state     SQLite: accounts, roots, items (3-way base), ops (journal), kv
-  holo-onedrive  Microsoft Graph: delta, ranged download, simple/session upload, retry/429
-  holo-gdrive    Google Drive scaffold (OAuth ready, methods NotImplemented)
-  holo-cfapi     Files On-Demand: sync root registration, placeholders, callbacks
+  holo-core      model, CloudProvider trait, RelPath, ignore rules, name rules, hashes
+  holo-auth      generic OAuth 2.0 PKCE (loopback) + stored tokens
+  holo-state     SQLite: accounts, roots, items (3-way base), local files, ops (journal), kv
+  holo-http      authenticated HTTP client for providers: retries, throttling, errors
+  holo-onedrive  Microsoft Graph: delta, ranged download, simple/session upload
+  holo-gdrive    Google Drive API v3: change feed, listing, resumable upload; fake server for tests
+  holo-local     LocalTree + LocalBackend: what the engine needs from the local side
+  holo-cfapi     ... on Windows: Files On-Demand (sync root, placeholders, callbacks)
+  holo-mirror    ... on macOS/Linux: ordinary files, folder watcher, unmounted-drive guard
   holo-engine    sync engine (provider- and filesystem-agnostic)
-  holo-cli       `holo` binary (+ library used by the UI)
-  holo-ui        `holo-ui` binary: tray icon + status window
+  holo-cli       `holo` binary (+ library used by the UI); platform.rs picks the backend
+  holo-ui        `holo-ui` binary: tray icon + status window (Windows)
 ```
 
 ```
@@ -219,16 +311,37 @@ Explorer ── CF callback ──► LocalEvent ──► debounce/classify ─
 placeholder read ── fetch_data ──► ranged download ──► 4 KiB-aligned write
 ```
 
+A mirror (macOS/Linux) has no callbacks:
+
+```
+folder watcher ── "something changed at" ──► compare with SQLite (inode) ──► upload / move / delete ──► journal
+cloud change ── download op (journal) ──► file next to the tree ──► verify ──► atomic swap
+```
+
 The engine touches the disk only through the `LocalTree` trait, so all of its logic (plan,
 conflicts, uploads, deletions) is tested against an in-memory filesystem and a fake provider.
+`crates/holo-engine/tests/drive_mirror.rs` tests all of it together: a real folder, the real
+engine and a fake Google Drive over HTTP, including random changes on both sides at once.
 
-**Adding a provider** = implement `holo_core::CloudProvider` and register it in
-`holo-cli/src/providers.rs`. Provider differences live in `Capabilities` (per-folder vs.
-per-drive delta, hash algorithm, duplicate names).
+**Adding a provider** = implement `holo_core::CloudProvider` (`holo-http` does most of the HTTP
+side) and register it in `holo-cli/src/providers.rs`. Provider differences live in `Capabilities`
+(per-folder vs. per-drive delta, hash algorithm, duplicate names).
+
+**Adding a platform** = implement `holo_local::LocalBackend` and choose it in
+`holo-cli/src/platform.rs`.
 
 ## Building from source
 
-Requires Rust (stable, ≥ 1.93) on Windows.
+Requires Rust (stable, ≥ 1.93).
+
+On macOS and Linux only the command line is of use (`libssl-dev` and `pkg-config` are needed on
+Debian/Ubuntu):
+
+```sh
+cargo build --release -p holo-cli  # target/release/holo
+```
+
+On Windows:
 
 ```powershell
 cargo build --release              # target\release\holo.exe + holo-ui.exe (keep them together)
@@ -245,7 +358,8 @@ app icon and each `holo-<status>.svg` is a complete tray variant. `build.rs` ras
 ### Releases
 
 [`release.yml`](.github/workflows/release.yml) builds the installer, the portable zip and the
-bare executables on every `v*` tag and attaches them to a GitHub release. The tag must match
+bare executables, plus the macOS and Linux archives, on every `v*` tag and attaches them to a
+GitHub release. The tag must match
 the workspace version in `Cargo.toml`. The `bump` task bumps that version, commits
 (`🔖 vX.Y.Z`) and creates the annotated tag; `--push` also pushes the branch and the tag,
 which triggers the release:
@@ -265,6 +379,12 @@ Running the workflow manually only builds the artifacts (downloadable from the r
 ```powershell
 cargo test --workspace                                                     # unit + engine scenarios
 cargo test -p holo-cfapi --test real_sync_root -- --ignored --nocapture    # real Cloud Filter driver
+```
+
+On Linux add `--exclude holo-ui`. To look for sync bugs with more random scenarios:
+
+```sh
+HOLO_SEEDS=100..150 cargo test -p holo-engine --test drive_mirror random
 ```
 
 The real-driver test registers a temporary sync root under `target/`, creates placeholders,
@@ -290,15 +410,25 @@ The real-driver test (`--ignored`) is excluded; add `-- --include-ignored` to in
 
 ## Known limitations
 
-- **Not yet validated against a real OneDrive account at scale**: login, delta, upload and
-  download are covered mainly by parsing/unit tests.
+- **Not yet validated against a real account at scale.** OneDrive is covered mainly by
+  parsing/unit tests, Google Drive by tests against a fake server.
 - Large upload sessions resume within the process, but not after a crash (they restart).
 - Business accounts use whole-drive delta (Graph doesn't support per-folder delta there).
 - No IPC: the UI and CLI talk to the daemon through the database (kv) and a stop event.
-- `holo add-root` / `plan` refuse folders that are already a sync root of another provider
-  (e.g. the official OneDrive client).
+- `holo add-root` / `plan` refuse folders that another sync app already manages (e.g. the official
+  OneDrive client) where the system tells: any sync root on Windows, `~/Library/CloudStorage` and
+  iCloud Drive on macOS. Elsewhere, and on Linux, don't point two sync apps at the same folder.
+- On macOS and Linux, what someone adds or moves in the cloud into a folder at the very moment you
+  delete that folder goes to the cloud's trash with it. It can be restored from there.
 - Shared items ("Add to my OneDrive") and OneNote packages are ignored.
-- Hashes are not validated after hydration (only size/TLS).
+- Hashes are not validated after hydration (only size/TLS); on macOS and Linux they are.
+- Google Drive: only *My Drive* (no shared drives, *Shared with me* or shortcuts). Google Docs,
+  Sheets and the like are skipped, since they have no file content. Files that share a name in the
+  same folder get a suffix locally; the cloud keeps its names.
+- macOS and Linux: symlinks and special files are skipped, and hard links become separate files;
+  extended attributes (such as Finder tags) are lost when a new version arrives from the cloud.
+  Case-only renames and moves are recognized less reliably on exFAT and network drives. A drive
+  mounted *inside* a synced folder isn't guarded by `.holo/`.
 
 See [ROADMAP.md](ROADMAP.md) for what's planned.
 
