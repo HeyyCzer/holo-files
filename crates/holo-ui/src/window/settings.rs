@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 use holo_cli::cmd::service::TaskMode;
-use holo_cli::config::{ConcurrencySetting, Config, UpdateMode};
+use holo_cli::config::{ConcurrencySetting, Config, UpdateChannel, UpdateMode};
 use holo_engine::EngineConfig;
 
 use super::{
@@ -400,7 +400,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             row(
                 ui,
                 "Quando houver versão nova",
-                "Lido pelo ícone da bandeja ao iniciar.",
+                "Vale para o ícone da bandeja assim que salvar.",
                 |ui| {
                     ui.vertical(|ui| {
                         ui.radio_value(
@@ -414,6 +414,27 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                             "Instalar sozinho quando nada estiver sincronizando",
                         );
                         ui.radio_value(&mut u.mode, UpdateMode::Off, "Não verificar");
+                    });
+                },
+            );
+            row(
+                ui,
+                "Canal",
+                "O beta recebe as versões novas antes, ainda em teste.",
+                |ui| {
+                    ui.vertical(|ui| {
+                        for (channel, label) in [
+                            (UpdateChannel::Stable, "Estável"),
+                            (UpdateChannel::Beta, "Beta"),
+                        ] {
+                            if ui.radio(u.channel() == channel, label).clicked() {
+                                u.channel = Some(channel);
+                            }
+                        }
+                        let beta = UpdateChannel::of(env!("CARGO_PKG_VERSION"));
+                        if beta == UpdateChannel::Beta && u.channel() == UpdateChannel::Stable {
+                            help(ui, "Este beta fica até sair uma versão estável mais nova.");
+                        }
                     });
                 },
             );
@@ -508,9 +529,14 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         }
         match cfg.save(&app.ctx.paths) {
             Ok(()) => {
+                // The daemon has nothing to do with updates.
+                app.settings.restart_hint |= cfg
+                    != Config {
+                        update: cfg.update.clone(),
+                        ..app.ctx.cfg.clone()
+                    };
                 app.ctx.cfg = cfg.clone();
                 app.settings.sync_from(&cfg);
-                app.settings.restart_hint = true;
                 app.say(Tone::Ok, "Configurações salvas.");
             }
             Err(e) => app.say(Tone::Error, format!("Não consegui salvar: {e:#}")),
