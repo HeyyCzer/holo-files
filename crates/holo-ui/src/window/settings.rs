@@ -23,6 +23,7 @@ pub struct State {
     blocked: String,
     tenant: Tenant,
     tenant_custom: String,
+    gdrive_secret: String,
     /// Saved while the daemon runs: it still uses the old values.
     restart_hint: bool,
     /// How the daemon starts on its own (the registered task), and the choice on screen.
@@ -54,6 +55,7 @@ impl State {
             blocked: String::new(),
             tenant: Tenant::Common,
             tenant_custom: String::new(),
+            gdrive_secret: String::new(),
             restart_hint: false,
             startup: None,
             startup_pick: None,
@@ -83,13 +85,20 @@ impl State {
                 .as_deref()
                 .unwrap_or(&EngineConfig::default().blocked_hydration_processes),
         );
-        self.onedrive_from(cfg);
+        self.apps_from(cfg);
     }
 
-    /// Only the OneDrive app fields (after the sign-in wizard saved them).
-    pub fn onedrive_from(&mut self, cfg: &Config) {
+    /// Only the app registrations (after the sign-in wizard saved them).
+    pub fn apps_from(&mut self, cfg: &Config) {
         self.draft.onedrive = cfg.onedrive.clone();
+        self.draft.gdrive = cfg.gdrive.clone();
+        self.gdrive_secret = cfg.gdrive.client_secret.clone().unwrap_or_default();
         (self.tenant, self.tenant_custom) = Tenant::from_config(cfg.onedrive.tenant.as_deref());
+    }
+
+    /// Offer to restart the daemon, which goes on with the settings it started with.
+    pub fn needs_restart(&mut self) {
+        self.restart_hint = true;
     }
 
     fn build(&self) -> Config {
@@ -105,6 +114,7 @@ impl State {
             self.blocked_custom.then(|| parse_lines(&self.blocked));
         c.onedrive.client_id = c.onedrive.client_id.trim().to_owned();
         c.onedrive.tenant = self.tenant.to_config(&self.tenant_custom);
+        c.gdrive = accounts::gdrive_config(&c.gdrive.client_id, &self.gdrive_secret);
         c
     }
 }
@@ -420,7 +430,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.add_space(10.0);
 
-    // ------------------------------------------------------------ onedrive
+    // --------------------------------------------------- app registrations
     let mut to_wizard = false;
     widgets::card(ui, |ui| {
         widgets::section(ui, "OneDrive (registro do aplicativo)");
@@ -430,9 +440,12 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             &mut s.tenant,
             &mut s.tenant_custom,
         );
+        ui.add_space(12.0);
+        widgets::section(ui, "Google Drive (cliente OAuth)");
+        accounts::gdrive_fields(ui, &mut s.draft.gdrive.client_id, &mut s.gdrive_secret);
         ui.add_space(4.0);
         if ui
-            .link("Como obter o client_id? Ver o passo a passo")
+            .link("Como obter esses dados? Ver o passo a passo")
             .clicked()
         {
             to_wizard = true;
@@ -451,7 +464,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .button("Restaurar padrões")
-                .on_hover_text("Volta sincronização e atualizações aos valores padrão (não mexe no client_id). Ainda precisa salvar.")
+                .on_hover_text("Volta sincronização e atualizações aos valores padrão (não mexe nos registros de aplicativo). Ainda precisa salvar.")
                 .clicked()
             {
                 let d = Config {
@@ -478,7 +491,19 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         let cfg = app.settings.build();
         if !cfg.onedrive.client_id.is_empty() && !accounts::valid_client_id(&cfg.onedrive.client_id)
         {
-            app.say(Tone::Error, "client_id inválido: deve ser um GUID.");
+            app.say(
+                Tone::Error,
+                "client_id do OneDrive inválido: deve ser um GUID.",
+            );
+            return;
+        }
+        if !cfg.gdrive.client_id.is_empty()
+            && !accounts::valid_google_client_id(&cfg.gdrive.client_id)
+        {
+            app.say(
+                Tone::Error,
+                "client_id do Google inválido: deve terminar em .apps.googleusercontent.com.",
+            );
             return;
         }
         match cfg.save(&app.ctx.paths) {
