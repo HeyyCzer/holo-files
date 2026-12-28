@@ -1831,16 +1831,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo-http"
+version = "0.1.7"
+dependencies = [
+ "futures",
+ "holo-auth",
+ "holo-core",
+ "rand",
+ "reqwest",
+ "serde",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "holo-onedrive"
 version = "0.1.7"
 dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "futures",
  "holo-auth",
  "holo-core",
- "rand",
+ "holo-http",
  "reqwest",
  "serde",
  "serde_json",

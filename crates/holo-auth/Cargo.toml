@@ -1,6 +1,6 @@
 [package]
 name = "holo-auth"
-description = "Provider-agnostic OAuth 2.0 (PKCE loopback) and DPAPI-protected token storage"
+description = "Provider-agnostic OAuth 2.0 (PKCE loopback) and protected token storage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

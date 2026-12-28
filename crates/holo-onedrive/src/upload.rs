@@ -1,5 +1,7 @@
 //! Simple (≤ threshold) and resumable session uploads.
 
+use std::path::Path;
+
 use bytes::Bytes;
 use holo_core::{ProviderError, ProviderResult, RemoteItem, UploadRequest, UploadTarget};
 use reqwest::Method;
@@ -7,9 +9,10 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::{
+    ITEM_SELECT, check_name,
     dto::{DriveItem, UploadSession},
     encode_segment,
-    graph::{GRAPH, GraphClient, error_from},
+    graph::{GRAPH, GraphClient},
 };
 
 /// Graph requires session chunks to be multiples of 320 KiB, at most 60 MiB.
@@ -26,11 +29,39 @@ fn to_item(item: DriveItem) -> ProviderResult<RemoteItem> {
 }
 
 pub async fn upload(graph: &GraphClient, req: UploadRequest<'_>) -> ProviderResult<RemoteItem> {
-    if req.size <= graph.opts.simple_upload_max {
+    if let UploadTarget::New { name, .. } = req.target {
+        check_name(name)?;
+    }
+    let result = if req.size <= graph.opts.simple_upload_max {
         simple(graph, req).await
     } else {
         session(graph, req).await
+    };
+    match (result, req.target) {
+        (Err(ProviderError::PreconditionFailed), UploadTarget::Replace { id, .. }) => {
+            // Possibly by an attempt of ours whose answer got lost.
+            let url = format!("{GRAPH}/me/drive/items/{id}?$select={ITEM_SELECT}");
+            let current = to_item(graph.get_json(&url).await?)?;
+            if has_content_of(&current, req.source).await? {
+                Ok(current)
+            } else {
+                Err(ProviderError::PreconditionFailed)
+            }
+        }
+        (result, _) => result,
     }
+}
+
+async fn has_content_of(item: &RemoteItem, path: &Path) -> ProviderResult<bool> {
+    let Some(remote) = item.hash.clone() else {
+        return Ok(false);
+    };
+    let path = path.to_owned();
+    let local = tokio::task::spawn_blocking(move || holo_core::hash::hash_file(&path, remote.algo))
+        .await
+        .map_err(|e| ProviderError::Other(e.to_string()))?
+        .map_err(io)?;
+    Ok(local.is_some() && local == item.hash)
 }
 
 async fn simple(graph: &GraphClient, req: UploadRequest<'_>) -> ProviderResult<RemoteItem> {
@@ -48,11 +79,7 @@ async fn simple(graph: &GraphClient, req: UploadRequest<'_>) -> ProviderResult<R
         }
     };
     let resp = graph.put_bytes(&url, data, if_match).await?;
-    to_item(
-        resp.json()
-            .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?,
-    )
+    to_item(resp.json().await.map_err(holo_http::net)?)
 }
 
 async fn session(graph: &GraphClient, req: UploadRequest<'_>) -> ProviderResult<RemoteItem> {
@@ -78,6 +105,7 @@ async fn session(graph: &GraphClient, req: UploadRequest<'_>) -> ProviderResult<
     if result.is_err() {
         // Best effort: release the server-side session.
         let _ = graph
+            .api
             .unauthenticated(Method::DELETE, &session.upload_url, |rb| rb)
             .await;
     }
@@ -106,6 +134,7 @@ async fn upload_chunks(
         tracing::debug!(offset, end, total, "upload chunk");
 
         let resp = graph
+            .api
             .unauthenticated(Method::PUT, upload_url, |rb| {
                 rb.header("Content-Range", format!("bytes {offset}-{end}/{total}"))
                     .header("Content-Length", len.to_string())
@@ -115,19 +144,16 @@ async fn upload_chunks(
 
         match resp {
             Ok(r) if r.status().as_u16() == 200 || r.status().as_u16() == 201 => {
-                return to_item(
-                    r.json()
-                        .await
-                        .map_err(|e| ProviderError::Network(e.to_string()))?,
-                );
+                return to_item(r.json().await.map_err(holo_http::net)?);
             }
             Ok(r) if r.status().as_u16() == 202 => {
                 offset = next_expected(r).await.unwrap_or(end + 1);
             }
-            Ok(r) => return Err(error_from(r).await),
+            Ok(r) => return Err(graph.api.error_from(r).await),
             // Chunk failed after retries: ask the session where to resume from.
             Err(e) if e.is_transient() => {
                 let status = graph
+                    .api
                     .unauthenticated(Method::GET, upload_url, |rb| rb)
                     .await?;
                 offset = next_expected(status).await.ok_or(e)?;
