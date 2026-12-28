@@ -31,6 +31,12 @@ impl RelPath {
         Some(Self(parts.join("/")))
     }
 
+    /// A path written by [`RelPath::as_str`] earlier. Unlike [`RelPath::parse`] it takes
+    /// `\\` literally: it is an ordinary character in macOS and Linux file names.
+    pub fn from_normalized(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
     /// Relative path of `path` below `root`, or `None` if it is outside.
     pub fn from_local(root: &Path, path: &Path) -> Option<Self> {
         let rel = strip_prefix_ci(path, root)?;
@@ -198,6 +204,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn from_local_roundtrip() {
+        let root = Path::new("/sync/Root");
+        let p = RelPath::from_local(root, Path::new("/sync/Root/A/b.txt")).unwrap();
+        assert_eq!(p.as_str(), "A/b.txt");
+        assert_eq!(p.to_local(root), PathBuf::from("/sync/Root/A/b.txt"));
+        assert!(RelPath::from_local(root, Path::new("/other/x")).is_none());
+        // `\` is part of the name here, and survives storage.
+        let p = RelPath::from_local(root, Path::new(r"/sync/Root/a\b")).unwrap();
+        assert_eq!(p.name(), r"a\b");
+        assert_eq!(RelPath::from_normalized(p.as_str()), p);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn from_local_roundtrip() {
         let root = Path::new(r"C:\Sync\Root");
         let p = RelPath::from_local(root, Path::new(r"c:\sync\root\A\b.txt")).unwrap();

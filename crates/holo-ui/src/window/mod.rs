@@ -25,6 +25,7 @@ use crate::{actions, actions::Job, icon, snapshot::Snapshot};
 use icons::Icon;
 
 const REFRESH: Duration = Duration::from_secs(1);
+#[cfg(windows)]
 const SHOW_EVENT: &str = "Local\\holo-ui-show";
 
 #[derive(PartialEq, Clone, Copy)]

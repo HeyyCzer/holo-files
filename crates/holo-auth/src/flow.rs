@@ -119,6 +119,9 @@ async fn token_request(
     let resp = http.post(&cfg.token_url).form(form).send().await?;
     let status = resp.status();
     let body = resp.text().await?;
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(AuthError::Unavailable(format!("HTTP {status}")));
+    }
     if !status.is_success() {
         let msg = serde_json::from_str::<TokenErrorResponse>(&body)
             .map(|e| format!("{}: {}", e.error, e.error_description.unwrap_or_default()))

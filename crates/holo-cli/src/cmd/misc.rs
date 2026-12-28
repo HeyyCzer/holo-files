@@ -4,14 +4,15 @@ use anyhow::bail;
 use holo_state::{OpRecord, OpState};
 
 use super::Ctx;
-use crate::{OpsAction, StreamArgs};
+use crate::{OpsAction, StreamArgs, platform};
 
 pub fn config(ctx: &Ctx) -> anyhow::Result<()> {
     println!("config : {}", ctx.paths.config_file.display());
     println!("state  : {}", ctx.paths.db().display());
     println!(
-        "tokens : {} (DPAPI-encrypted)",
-        ctx.paths.tokens().display()
+        "tokens : {} ({})",
+        ctx.paths.tokens().display(),
+        platform::TOKEN_PROTECTION
     );
     println!("logs   : {}", ctx.paths.logs().display());
     println!("trash  : {}", ctx.paths.trash().display());
@@ -77,8 +78,8 @@ pub async fn ops(ctx: &Ctx, action: OpsAction, stream: StreamArgs) -> anyhow::Re
             ctx.state.release_held_ops(None)?
         ),
         OpsAction::Discard => println!(
-            "Discarded {} held operation(s).",
-            ctx.state.discard_held_ops(None)?
+            "Discarded {} held operation(s). Files whose deletion was held come back.",
+            holo_engine::ops::discard_held(&ctx.state)?
         ),
         OpsAction::Retry => {
             let mut n = 0;
@@ -112,35 +113,13 @@ fn op_line(o: &OpRecord) -> String {
     )
 }
 
-/// Pin = "always keep on this device"; unpin = "free up space". The running daemon
-/// sees the attribute change and hydrates / dehydrates.
+/// Pin = "always keep on this device"; unpin = "free up space".
 pub fn pin(path: &Path, keep: bool) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    {
-        use holo_cfapi::{PinState, placeholder};
-        let path = std::path::absolute(path)?;
-        placeholder::set_pin(
-            &path,
-            if keep {
-                PinState::Pinned
-            } else {
-                PinState::Unpinned
-            },
-        )?;
-        if !keep && path.is_file() {
-            // Freeing space needs no network: do it right away.
-            let _ = placeholder::dehydrate(&path);
-        }
-        println!(
-            "{} {}",
-            if keep { "Pinned" } else { "Freed" },
-            path.display()
-        );
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (path, keep);
-        anyhow::bail!("pinning requires Windows")
-    }
+    platform::pin(path, keep)?;
+    println!(
+        "{} {}",
+        if keep { "Pinned" } else { "Freed" },
+        path.display()
+    );
+    Ok(())
 }

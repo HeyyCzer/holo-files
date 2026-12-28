@@ -1,4 +1,4 @@
-//! User configuration (`%APPDATA%\holo\config.toml`) and on-disk locations.
+//! User configuration (`config.toml`; `holo config` tells where) and on-disk locations.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -27,6 +27,8 @@ pub struct OneDriveConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GoogleDriveConfig {
+    /// OAuth client of type "Desktop app". Google also wants its secret, which for such
+    /// clients isn't one.
     pub client_id: String,
     pub client_secret: Option<String>,
 }
@@ -65,10 +67,33 @@ pub enum UpdateMode {
     Off,
 }
 
+/// Which releases `holo-ui` updates to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// GitHub's latest release, which never is a pre-release.
+    Stable,
+    /// The newest release, pre-releases (`vX.Y.Z-beta.N`) included.
+    Beta,
+}
+
+impl UpdateChannel {
+    /// The channel a build with this version belongs to.
+    pub fn of(version: &str) -> Self {
+        if version.contains('-') {
+            Self::Beta
+        } else {
+            Self::Stable
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
     pub mode: UpdateMode,
+    /// Unset: the running build's, see [`UpdateConfig::channel`].
+    pub channel: Option<UpdateChannel>,
     pub check_interval_hours: u64,
 }
 
@@ -76,8 +101,17 @@ impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             mode: UpdateMode::Auto,
+            channel: None,
             check_interval_hours: 24,
         }
+    }
+}
+
+impl UpdateConfig {
+    /// The channel the user picked, or the one the running build belongs to.
+    pub fn channel(&self) -> UpdateChannel {
+        self.channel
+            .unwrap_or(UpdateChannel::of(env!("CARGO_PKG_VERSION")))
     }
 }
 
@@ -161,8 +195,9 @@ client_id = ""
 # tenant = "common"
 
 [gdrive]
-# Google Drive support is not implemented yet.
+# OAuth client of type "Desktop app" from your Google Cloud project (see README).
 client_id = ""
+# client_secret = ""
 
 [sync]
 poll_interval_secs = 30
@@ -179,6 +214,8 @@ ignore = []
 # Updates of the installed version (portable copies only get a notice):
 # "notify" (download and offer in the tray menu), "auto" (install when idle) or "off".
 mode = "auto"
+# "stable" or "beta" (new versions early). Unset: "beta" for a beta version, else "stable".
+# channel = "beta"
 check_interval_hours = 24
 "#;
 
@@ -246,6 +283,9 @@ impl Config {
         };
         if let Some(b) = &s.blocked_hydration_processes {
             e.blocked_hydration_processes = b.clone();
+        }
+        if let Some(name) = crate::platform::machine_name() {
+            e.machine_name = name;
         }
         e
     }
@@ -333,5 +373,27 @@ mod tests {
         let cfg: Config = toml::from_str(TEMPLATE).unwrap();
         assert!(matches!(cfg.sync.concurrency(), Concurrency::Auto { .. }));
         assert_eq!(cfg.update.mode, UpdateMode::Auto);
+        assert_eq!(cfg.update.channel, None);
+    }
+
+    #[test]
+    fn update_channel_is_the_picked_one_or_the_builds() {
+        assert_eq!(UpdateChannel::of("0.2.0"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::of("0.2.0-beta.1"), UpdateChannel::Beta);
+        let mut cfg = Config::parse(TEMPLATE).unwrap();
+        assert_eq!(
+            cfg.update.channel(),
+            UpdateChannel::of(env!("CARGO_PKG_VERSION"))
+        );
+        for (channel, text) in [
+            (UpdateChannel::Beta, "\nchannel = \"beta\""),
+            (UpdateChannel::Stable, "\nchannel = \"stable\""),
+        ] {
+            cfg.update.channel = Some(channel);
+            let out = cfg.merged_into(TEMPLATE).unwrap();
+            assert!(out.contains(text), "{out}");
+            assert_eq!(Config::parse(&out).unwrap().update.channel(), channel);
+        }
+        assert!(Config::parse("[update]\nchannel = \"nightly\"").is_err());
     }
 }

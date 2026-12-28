@@ -1,5 +1,9 @@
-//! Updates from GitHub releases. The tray checks `releases/latest`; for an installed copy
-//! it downloads `holo-setup-<version>.exe`, checks it against the release's
+//! Updates from GitHub releases. The tray looks for a newer one on the user's channel: on
+//! `stable` that is `releases/latest`, which never is a pre-release; on `beta` the highest
+//! version of all, so a beta also reaches the final release. Going back to `stable` never
+//! downgrades: a beta stays until a stable release is newer.
+//!
+//! For an installed copy it downloads `holo-setup-<version>.exe`, checks it against the release's
 //! `SHA256SUMS.txt` and runs it silently. The installer stops the daemon and the tray,
 //! replaces the binaries and starts both again (`/relaunch=1`, see `installer/holo.iss`).
 //! Portable copies only get a link to the release page.
@@ -12,28 +16,25 @@ use std::{
 };
 
 use anyhow::Context as _;
+use holo_cli::config::UpdateChannel;
+pub use semver::Version;
 use sha2::{Digest, Sha256};
 
 const REPO: &str = "HeyyCzer/holo-files";
 /// `AppId` in `installer/holo.iss`: Inno Setup's uninstall key is `<AppId>_is1`.
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B31B6BE9-5ED5-4619-8672-5ADB8AB099F1}_is1";
 
-pub type Version = (u64, u64, u64);
-
-/// `1.2.3` or `v1.2.3`; anything else (pre-release suffixes included) is `None`.
+/// `1.2.3`, `v1.2.3` or `v1.2.3-beta.4`.
 pub fn parse_version(s: &str) -> Option<Version> {
-    let s = s.strip_prefix('v').unwrap_or(s);
-    let mut it = s.split('.').map(|p| p.parse::<u64>().ok());
-    let v = (it.next()??, it.next()??, it.next()??);
-    it.next().is_none().then_some(v)
+    Version::parse(s.strip_prefix('v').unwrap_or(s)).ok()
 }
 
 pub fn current() -> Version {
-    parse_version(env!("CARGO_PKG_VERSION")).expect("workspace version is x.y.z")
+    parse_version(env!("CARGO_PKG_VERSION")).expect("cargo only takes valid versions")
 }
 
-pub fn display((a, b, c): Version) -> String {
-    format!("v{a}.{b}.{c}")
+pub fn display(version: &Version) -> String {
+    format!("v{version}")
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,13 +52,13 @@ struct Asset {
     url: String,
 }
 
-/// The parts of a `releases/latest` response that matter here.
+/// The parts of a published release (GitHub API) that matter here.
 fn parse_release(json: &serde_json::Value) -> Option<Release> {
-    if json["draft"].as_bool() == Some(true) || json["prerelease"].as_bool() == Some(true) {
+    if json["draft"].as_bool() == Some(true) {
         return None;
     }
     let version = parse_version(json["tag_name"].as_str()?)?;
-    let setup_name = format!("holo-setup-{}.{}.{}.exe", version.0, version.1, version.2);
+    let setup_name = format!("holo-setup-{version}.exe");
     let asset = |name: &str| {
         json["assets"].as_array()?.iter().find_map(|a| {
             if a["name"].as_str()? != name {
@@ -75,6 +76,24 @@ fn parse_release(json: &serde_json::Value) -> Option<Release> {
         setup: asset(&setup_name),
         sums: asset("SHA256SUMS.txt"),
     })
+}
+
+/// The release in a `releases/latest` response.
+fn stable_release(json: &serde_json::Value) -> Option<Release> {
+    let release = parse_release(json)?;
+    let stable = json["prerelease"].as_bool() != Some(true) && release.version.pre.is_empty();
+    stable.then_some(release)
+}
+
+/// The highest version in a list of releases, pre-releases included. The list is by date,
+/// so a fix of the stable version may come before a newer beta. Releases that don't have
+/// their files (yet) don't count.
+fn newest_release(json: &serde_json::Value) -> Option<Release> {
+    json.as_array()?
+        .iter()
+        .filter_map(parse_release)
+        .filter(|r| r.setup.is_some() && r.sums.is_some())
+        .max_by(|a, b| a.version.cmp(&b.version))
 }
 
 /// Hash of `name` in a `sha256sum`-style file (`<hex>  <name>`).
@@ -159,21 +178,35 @@ pub enum Found {
     },
 }
 
-/// Look for a newer release and, for an installed copy, download and verify its installer.
-/// Blocking: run it off the UI thread.
-pub fn check() -> anyhow::Result<Found> {
-    let client = client()?;
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+/// The release an up to date copy on `channel` has, if there is any.
+fn newest(
+    client: &reqwest::blocking::Client,
+    channel: UpdateChannel,
+) -> anyhow::Result<Option<Release>> {
+    let path = match channel {
+        UpdateChannel::Stable => "releases/latest",
+        UpdateChannel::Beta => "releases?per_page=30",
+    };
     let res = client
-        .get(&url)
+        .get(format!("https://api.github.com/repos/{REPO}/{path}"))
         .send()
         .context("querying GitHub releases")?;
     // No published release yet.
     if res.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(Found::UpToDate);
+        return Ok(None);
     }
-    let json: serde_json::Value = res.error_for_status()?.json()?;
-    let Some(release) = parse_release(&json).filter(|r| r.version > current()) else {
+    let json = res.error_for_status()?.json()?;
+    Ok(match channel {
+        UpdateChannel::Stable => stable_release(&json),
+        UpdateChannel::Beta => newest_release(&json),
+    })
+}
+
+/// Look for a newer release on `channel` and, for an installed copy, download and verify its installer.
+/// Blocking: run it off the UI thread.
+pub fn check(channel: UpdateChannel) -> anyhow::Result<Found> {
+    let client = client()?;
+    let Some(release) = newest(&client, channel)?.filter(|r| r.version > current()) else {
         return Ok(Found::UpToDate);
     };
     let (Some(setup), Some(sums), true) = (&release.setup, &release.sums, installed()) else {
@@ -218,7 +251,7 @@ pub fn check() -> anyhow::Result<Found> {
 /// update failed and [`failed_attempt`] keeps `auto` mode from trying it in a loop.
 pub fn install(
     installer: &Path,
-    version: Version,
+    version: &Version,
     attempt: &Path,
     logs: &Path,
 ) -> anyhow::Result<Child> {
@@ -239,9 +272,9 @@ pub fn install(
 }
 
 /// The version of an earlier [`install`] that didn't get installed, if any.
-pub fn failed_attempt(attempt: &Path, current: Version) -> Option<Version> {
+pub fn failed_attempt(attempt: &Path, current: &Version) -> Option<Version> {
     let version = parse_version(std::fs::read_to_string(attempt).ok()?.trim())?;
-    if version > current {
+    if version > *current {
         return Some(version);
     }
     let _ = std::fs::remove_file(attempt);
@@ -253,48 +286,98 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A release with the files `release.yml` attaches.
     fn release(tag: &str) -> serde_json::Value {
+        let version = tag.trim_start_matches('v');
         json!({
             "tag_name": tag,
             "html_url": format!("https://github.com/{REPO}/releases/tag/{tag}"),
             "draft": false,
-            "prerelease": false,
+            "prerelease": tag.contains('-'),
             "assets": [
-                {"name": "holo-setup-0.2.0.exe", "browser_download_url": "https://x/setup"},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://x/sums"},
-                {"name": "holo.exe", "browser_download_url": "https://x/holo"}
+                {"name": format!("holo-setup-{version}.exe"), "browser_download_url": format!("https://x/{tag}/setup")},
+                {"name": "SHA256SUMS.txt", "browser_download_url": format!("https://x/{tag}/sums")},
+                {"name": "holo.exe", "browser_download_url": format!("https://x/{tag}/holo")}
             ]
         })
     }
 
+    fn v(s: &str) -> Version {
+        parse_version(s).unwrap()
+    }
+
     #[test]
     fn versions_parse_and_order() {
-        assert_eq!(parse_version("v0.10.2"), Some((0, 10, 2)));
-        assert_eq!(parse_version("1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("v0.10.2"), Some(Version::new(0, 10, 2)));
+        assert_eq!(parse_version("1.2.3"), Some(Version::new(1, 2, 3)));
         assert_eq!(parse_version("v1.2"), None);
-        assert_eq!(parse_version("v1.2.3-beta"), None);
-        assert!(parse_version("v0.10.0") > parse_version("v0.9.9"));
-        assert_eq!(display((1, 2, 3)), "v1.2.3");
-        assert_eq!(parse_version(env!("CARGO_PKG_VERSION")), Some(current()));
+        assert_eq!(parse_version("nightly"), None);
+        let order = [
+            "0.9.9",
+            "0.10.0-beta.0",
+            "0.10.0-beta.2",
+            "0.10.0-beta.10",
+            "0.10.0",
+            "0.10.1-beta.0",
+        ];
+        assert!(order.windows(2).all(|w| v(w[0]) < v(w[1])));
+        assert_eq!(display(&v("1.2.3-beta.4")), "v1.2.3-beta.4");
+        assert_eq!(v(env!("CARGO_PKG_VERSION")), current());
     }
 
     #[test]
     fn release_picks_the_matching_installer_and_sums() {
-        let r = parse_release(&release("v0.2.0")).unwrap();
-        assert_eq!(r.version, (0, 2, 0));
-        assert_eq!(r.setup.unwrap().url, "https://x/setup");
-        assert_eq!(r.sums.unwrap().url, "https://x/sums");
-        assert!(r.page.ends_with("/v0.2.0"));
+        for tag in ["v0.2.0", "v0.2.0-beta.1"] {
+            let r = parse_release(&release(tag)).unwrap();
+            assert_eq!(r.version, v(tag));
+            assert_eq!(r.setup.unwrap().url, format!("https://x/{tag}/setup"));
+            assert_eq!(r.sums.unwrap().url, format!("https://x/{tag}/sums"));
+            assert!(r.page.ends_with(tag));
+        }
         // The installer name must carry the release's own version.
-        assert!(parse_release(&release("v0.3.0")).unwrap().setup.is_none());
+        let mut j = release("v0.2.0");
+        j["tag_name"] = json!("v0.3.0");
+        assert!(parse_release(&j).unwrap().setup.is_none());
     }
 
     #[test]
-    fn drafts_prereleases_and_odd_tags_are_ignored() {
-        let mut j = release("v0.2.0");
-        j["prerelease"] = json!(true);
-        assert!(parse_release(&j).is_none());
-        assert!(parse_release(&release("nightly")).is_none());
+    fn stable_takes_no_drafts_prereleases_or_odd_tags() {
+        assert!(stable_release(&release("v0.2.0")).is_some());
+        for (key, tag) in [("draft", "v0.2.0"), ("prerelease", "v0.2.0")] {
+            let mut j = release(tag);
+            j[key] = json!(true);
+            assert!(stable_release(&j).is_none(), "{key}");
+        }
+        // Published as a normal release by mistake.
+        let mut j = release("v0.2.0-beta.0");
+        j["prerelease"] = json!(false);
+        assert!(stable_release(&j).is_none());
+        assert!(stable_release(&release("nightly")).is_none());
+    }
+
+    #[test]
+    fn beta_takes_the_highest_version_whatever_the_date() {
+        let newest = |tags: &[&str]| {
+            let list = tags.iter().map(|t| release(t)).collect();
+            newest_release(&serde_json::Value::Array(list)).map(|r| r.version)
+        };
+        // A stable fix published after a beta of the next version.
+        let tags = ["v0.1.8", "v0.2.0-beta.10", "v0.2.0-beta.9", "v0.1.7"];
+        assert_eq!(newest(&tags), Some(v("0.2.0-beta.10")));
+        // The final release, over its betas.
+        assert_eq!(newest(&["v0.2.0-beta.2", "v0.2.0"]), Some(v("0.2.0")));
+        assert_eq!(newest(&["nightly"]), None);
+        assert_eq!(newest(&[]), None);
+    }
+
+    #[test]
+    fn beta_skips_drafts_and_releases_without_their_files() {
+        let mut draft = release("v0.4.0-beta.0");
+        draft["draft"] = json!(true);
+        let mut uploading = release("v0.3.0-beta.0");
+        uploading["assets"] = json!([]);
+        let list = json!([draft, uploading, release("v0.2.0-beta.0")]);
+        assert_eq!(newest_release(&list).unwrap().version, v("0.2.0-beta.0"));
     }
 
     #[test]
@@ -315,11 +398,12 @@ mod tests {
     #[test]
     fn failed_attempt_is_remembered_until_installed() {
         let file = std::env::temp_dir().join(format!("holo-attempt-{}", std::process::id()));
-        assert_eq!(failed_attempt(&file, (0, 1, 5)), None);
-        std::fs::write(&file, display((0, 1, 6))).unwrap();
-        assert_eq!(failed_attempt(&file, (0, 1, 5)), Some((0, 1, 6)));
+        let (old, new) = (v("0.2.0-beta.0"), v("0.2.0-beta.1"));
+        assert_eq!(failed_attempt(&file, &old), None);
+        std::fs::write(&file, display(&new)).unwrap();
+        assert_eq!(failed_attempt(&file, &old), Some(new.clone()));
         assert!(file.exists());
-        assert_eq!(failed_attempt(&file, (0, 1, 6)), None);
+        assert_eq!(failed_attempt(&file, &new), None);
         assert!(!file.exists());
     }
 

@@ -1,13 +1,13 @@
-//! `holo service`: run the daemon in the background.
+//! A per-user scheduled task.
 //!
 //! Not a real Windows service on purpose: the tokens are DPAPI-encrypted per user,
-//! which LocalSystem/S4U can't decrypt. So, like OneDrive, it's a per-user scheduled
-//! task without a console window (`conhost --headless`), restarted on failure, in one
-//! of two modes:
+//! which LocalSystem/S4U can't decrypt. So, like OneDrive, it's a task without a console
+//! window (`conhost --headless`), restarted on failure, in one of two modes:
 //! - [`TaskMode::Logon`]: starts at logon in the user's session, ends with it.
 //! - [`TaskMode::Always`]: also runs with nobody logged on: up within 5 minutes of
-//!   boot (servers rebooted by Windows Update), and back if it dies. Task Scheduler stores the user's password to
-//!   log on as them, which keeps DPAPI working; the daemon then runs in session 0.
+//!   boot (servers rebooted by Windows Update), and back if it dies. Task Scheduler stores
+//!   the user's password to log on as them, which keeps DPAPI working; the daemon then
+//!   runs in session 0.
 //!
 //! `stop` asks the daemon to shut down cleanly through a named event instead of
 //! killing it.
@@ -18,57 +18,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 
-use super::{Ctx, daemon_running};
-use crate::ServiceAction;
+use super::{
+    STOP_TIMEOUT, Signal, TASK_NAME, TaskInfo, TaskMode, after_install, start, wait_stopped,
+};
+use crate::cmd::{Ctx, daemon_running};
 
-pub const TASK_NAME: &str = "HoloFiles";
-/// How long a daemon gets to finish what it is doing after being asked to stop.
-pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Event name of daemons up to 0.1.5 (session-local, one per session).
 const LEGACY_STOP_EVENT: &str = "Local\\holo-files-stop";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskMode {
-    Logon,
-    Always,
-}
-
-/// The registered task, as far as holo cares.
-#[derive(Clone, Debug)]
-pub struct TaskInfo {
-    pub mode: TaskMode,
-    /// The action's arguments (`--headless "<holo.exe>" run`).
-    pub runs: String,
-}
-
-impl TaskInfo {
-    pub fn runs_exe(&self, exe: &str) -> bool {
-        self.runs.to_lowercase().contains(&exe.to_lowercase())
-    }
-}
-
-pub async fn service(ctx: &Ctx, action: ServiceAction) -> anyhow::Result<()> {
-    match action {
-        ServiceAction::Install {
-            no_start,
-            always,
-            logon,
-        } => install(ctx, !no_start, always, logon).await,
-        ServiceAction::Uninstall => uninstall(ctx).await,
-        ServiceAction::Start { replace: false } => start(),
-        ServiceAction::Start { replace: true } => replace(ctx).await,
-        ServiceAction::Stop => stop(ctx).await,
-        ServiceAction::Status { check: true } => {
-            std::process::exit(if daemon_running(ctx) { 0 } else { 1 })
-        }
-        ServiceAction::Status { check: false } => status(ctx),
-    }
-}
-
-async fn install(ctx: &Ctx, start_now: bool, always: bool, logon: bool) -> anyhow::Result<()> {
-    if ctx.state.roots()?.is_empty() {
-        bail!("no sync roots; add one with `holo add-root` first");
-    }
+pub async fn install(ctx: &Ctx, start_now: bool, always: bool, logon: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()
         .context("locating holo.exe")?
         .canonicalize()?;
@@ -92,7 +50,7 @@ async fn install(ctx: &Ctx, start_now: bool, always: bool, logon: bool) -> anyho
             // when it already runs this exe (upgrades install to the same place).
             Some(t) if t.mode == TaskMode::Always && t.runs_exe(&exe) => {
                 println!("Task '{TASK_NAME}' already runs {exe} logged on or not; kept as is.");
-                return maybe_start(ctx, start_now);
+                return after_install(ctx, start_now);
             }
             Some(t) if t.mode == TaskMode::Always => bail!(
                 "task '{TASK_NAME}' runs logged on or not but points at another holo.exe ({}); re-run with --always (asks for the password) or --logon",
@@ -121,21 +79,10 @@ async fn install(ctx: &Ctx, start_now: bool, always: bool, logon: bool) -> anyho
     }
     println!("   exe  : {exe}");
     println!("   logs : {}", ctx.paths.logs().display());
-    maybe_start(ctx, start_now)
+    after_install(ctx, start_now)
 }
 
-fn maybe_start(ctx: &Ctx, start_now: bool) -> anyhow::Result<()> {
-    if start_now {
-        if daemon_running(ctx) {
-            println!("A daemon is already running; the task takes over from the next start.");
-        } else {
-            start()?;
-        }
-    }
-    Ok(())
-}
-
-async fn uninstall(ctx: &Ctx) -> anyhow::Result<()> {
+pub async fn uninstall(ctx: &Ctx) -> anyhow::Result<()> {
     if !task_installed() {
         println!("Task '{TASK_NAME}' is not installed.");
         return Ok(());
@@ -147,14 +94,8 @@ async fn uninstall(ctx: &Ctx) -> anyhow::Result<()> {
     stopped
 }
 
-fn start() -> anyhow::Result<()> {
-    run_task()?;
-    println!("Started. Follow it with `holo status --stream`.");
-    Ok(())
-}
-
 /// Start a daemon through the task that takes over from the running one.
-async fn replace(ctx: &Ctx) -> anyhow::Result<()> {
+pub async fn replace(ctx: &Ctx) -> anyhow::Result<()> {
     if !daemon_running(ctx) {
         return start();
     }
@@ -177,24 +118,13 @@ async fn replace(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_stopped(ctx: &Ctx, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while daemon_running(ctx) {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    true
-}
-
 /// Fails unless the daemon is really gone: the installer relies on it.
-async fn stop(ctx: &Ctx) -> anyhow::Result<()> {
+pub async fn stop(ctx: &Ctx) -> anyhow::Result<()> {
     if !daemon_running(ctx) {
         println!("holo is not running.");
         return Ok(());
     }
-    let signal = signal_stop()?;
+    let signal = signal_stop(ctx)?;
     match signal {
         Signal::Sent => {
             if wait_stopped(ctx, STOP_TIMEOUT).await {
@@ -221,28 +151,6 @@ async fn stop(ctx: &Ctx) -> anyhow::Result<()> {
         );
     }
     bail!("couldn't stop the running daemon (started by hand? use Ctrl+C in its console)")
-}
-
-fn status(ctx: &Ctx) -> anyhow::Result<()> {
-    println!(
-        "task   : {}",
-        match task_info().map(|t| t.mode) {
-            Some(TaskMode::Logon) => "installed (starts at logon)",
-            Some(TaskMode::Always) => "installed (runs logged on or not)",
-            None if task_installed() => "installed",
-            None => "not installed",
-        }
-    );
-    println!(
-        "daemon : {}",
-        if daemon_running(ctx) {
-            "running"
-        } else {
-            "stopped"
-        }
-    );
-    println!("logs   : {}", ctx.paths.logs().display());
-    Ok(())
 }
 
 // ------------------------------------------------------------------ task API
@@ -355,7 +263,7 @@ fn task_xml(user: &str, exe: &str, mode: TaskMode) -> String {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>holo-files: OneDrive Files On-Demand sync engine (holo run).</Description>
+    <Description>holo-files: cloud files sync engine (holo run).</Description>
   </RegistrationInfo>
   <Triggers>{boot}
     <LogonTrigger>
@@ -403,8 +311,6 @@ fn task_xml(user: &str, exe: &str, mode: TaskMode) -> String {
 "#
     )
 }
-
-#[cfg(windows)]
 mod sched {
     use anyhow::Context as _;
     use windows::Win32::System::Com::{
@@ -492,23 +398,11 @@ mod sched {
     }
 }
 
-#[cfg(not(windows))]
-mod sched {
-    pub fn task_xml(_name: &str) -> Option<String> {
-        None
-    }
-
-    pub fn register(_: &str, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
-        anyhow::bail!("scheduled tasks are Windows-only")
-    }
-}
-
 /// Prompt on the console and read a line without echoing it.
 fn read_password(prompt: &str) -> anyhow::Result<String> {
     use std::io::Write as _;
     print!("{prompt}");
     std::io::stdout().flush()?;
-    #[cfg(windows)]
     let restore = {
         use windows::Win32::System::Console::{
             CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
@@ -528,7 +422,6 @@ fn read_password(prompt: &str) -> anyhow::Result<String> {
     };
     let mut line = String::new();
     let r = std::io::stdin().read_line(&mut line);
-    #[cfg(windows)]
     if let Some((h, mode)) = restore {
         // SAFETY: restores the mode read above.
         unsafe {
@@ -551,17 +444,8 @@ fn stop_event_name() -> String {
     format!("holo-files-stop-{user}")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Signal {
-    Sent,
-    /// A daemon is listening, but this process may not signal it.
-    Denied,
-    NoListener,
-}
-
 /// Set the stop event of a running daemon.
-#[cfg(windows)]
-pub(super) fn signal_stop() -> anyhow::Result<Signal> {
+pub fn signal_stop(_ctx: &Ctx) -> anyhow::Result<Signal> {
     let name = stop_event_name();
     // Our session, then session 0 (an --always daemon), then a pre-0.1.6 daemon.
     signal_first(&[
@@ -570,8 +454,6 @@ pub(super) fn signal_stop() -> anyhow::Result<Signal> {
         LEGACY_STOP_EVENT.to_string(),
     ])
 }
-
-#[cfg(windows)]
 fn signal_first(names: &[String]) -> anyhow::Result<Signal> {
     use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
     use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
@@ -598,17 +480,11 @@ fn signal_first(names: &[String]) -> anyhow::Result<Signal> {
     Ok(result)
 }
 
-#[cfg(not(windows))]
-pub(super) fn signal_stop() -> anyhow::Result<Signal> {
-    Ok(Signal::NoListener)
-}
-
 /// The event `holo service stop` signals. Holds the raw handle, which stays open for
 /// the life of the process; `None` if it couldn't be created (Ctrl+C still works).
-pub(super) struct StopEvent(Option<usize>);
+pub struct StopEvent(Option<usize>);
 
 impl StopEvent {
-    #[cfg(windows)]
     pub fn create() -> Self {
         match create_event(&format!("Local\\{}", stop_event_name())) {
             Ok(h) => Self(Some(h.0 as usize)),
@@ -619,14 +495,8 @@ impl StopEvent {
         }
     }
 
-    #[cfg(not(windows))]
-    pub fn create() -> Self {
-        Self(None)
-    }
-
     /// Resolves when the event is signalled.
     pub async fn requested(self) {
-        #[cfg(windows)]
         if let Some(raw) = self.0 {
             use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
             use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -647,7 +517,6 @@ impl StopEvent {
 /// Manual-reset, unset event that any process of this user can signal. The default
 /// security of an --always daemon (batch logon, session 0) shuts out the user's own
 /// session, so `stop` got "access denied" and upgrades couldn't replace holo.exe.
-#[cfg(windows)]
 fn create_event(name: &str) -> anyhow::Result<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
@@ -687,7 +556,6 @@ fn create_event(name: &str) -> anyhow::Result<windows::Win32::Foundation::HANDLE
 }
 
 /// This process's user, as `S-1-5-...`.
-#[cfg(windows)]
 fn user_sid() -> anyhow::Result<String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -721,7 +589,7 @@ fn user_sid() -> anyhow::Result<String> {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -3,27 +3,29 @@
 pub mod cmd;
 pub mod config;
 pub mod load;
+pub mod lock;
 pub mod logging;
+pub mod platform;
 pub mod providers;
 
 use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum ServiceAction {
-    /// Register the startup task (and start it now unless --no-start). Re-running it
+    /// Start holo at logon (and now, unless --no-start). Re-running it
     /// keeps a task already in --always mode.
     Install {
         #[arg(long)]
         no_start: bool,
-        /// Also run with nobody logged on, within 5 minutes of boot (servers). Asks for
-        /// the account password, which Task Scheduler stores to log on as you.
+        /// Also run with nobody logged on, from boot on (servers; not on macOS). Windows
+        /// asks for the account password, which Task Scheduler stores to log on as you.
         #[arg(long, conflicts_with = "logon")]
         always: bool,
         /// Run only while you're logged on (the default; switches an --always task back).
         #[arg(long)]
         logon: bool,
     },
-    /// Stop the daemon and remove the logon task.
+    /// Stop the daemon and don't start it at logon any more.
     Uninstall,
     /// Start the daemon now through the task.
     Start {

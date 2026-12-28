@@ -121,7 +121,7 @@ impl ItemRecord {
             remote_id: RemoteItemId(r.get(1)?),
             parent_id: r.get::<_, Option<String>>(2)?.map(RemoteItemId),
             name: r.get(3)?,
-            rel_path: RelPath::parse(&rel).unwrap_or_default(),
+            rel_path: RelPath::from_normalized(rel),
             is_dir: r.get(5)?,
             size: r.get::<_, i64>(6)? as u64,
             modified: from_ms(r.get(7)?),
@@ -129,6 +129,39 @@ impl ItemRecord {
             ctag: r.get(9)?,
             hash: hash.as_deref().and_then(ContentHash::from_storage),
             synced_at: from_ms(r.get(11)?),
+        })
+    }
+}
+
+/// The file on disk behind an item, as last synced (mirrors only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalFile {
+    /// Inode; follows the file when it is renamed. `None`: nothing downloaded yet.
+    pub file_id: Option<u64>,
+    /// Creation time, where the filesystem has one: tells a file from a later one that
+    /// got the same inode.
+    pub birth_ns: Option<i64>,
+    pub size: u64,
+    pub mtime_ns: i64,
+    /// Also changes with an edit that puts the old mtime back, but not only then.
+    pub ctime_ns: i64,
+    /// Known to have such an edit: size and mtime don't tell.
+    pub edited: bool,
+    /// The item's current cloud version is still to be downloaded.
+    pub pending: bool,
+}
+
+impl LocalFile {
+    /// Columns `at..at + 7`.
+    pub(crate) fn from_row(r: &Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            file_id: r.get::<_, Option<i64>>(at)?.map(|v| v as u64),
+            birth_ns: r.get(at + 1)?,
+            size: r.get::<_, i64>(at + 2)? as u64,
+            mtime_ns: r.get(at + 3)?,
+            ctime_ns: r.get(at + 4)?,
+            edited: r.get(at + 5)?,
+            pending: r.get(at + 6)?,
         })
     }
 }

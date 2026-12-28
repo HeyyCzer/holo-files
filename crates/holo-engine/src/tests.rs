@@ -13,17 +13,17 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use holo_cfapi::{LocalState, PinState, PlaceholderSpec, PlaceholderState};
 use holo_core::{
     AccountInfo, ByteStream, Capabilities, ChangeBatch, ChangeCursor, CloudProvider, ContentHash,
     HashAlgo, ItemKind, ProviderError, ProviderKind, ProviderResult, RelPath, RemoteItem,
     RemoteItemId, UploadRequest, UploadTarget, hash::QuickXorHash, ignore_rules::IgnoreRules,
 };
+use holo_local::{LocalState, LocalTree, PinState, PlaceholderSpec, PlaceholderState};
 use holo_state::{AccountRecord, ItemRecord, RootRecord, StateStore};
 use tokio::sync::{Notify, mpsc};
 
 use crate::{
-    EngineConfig, LocalTree,
+    EngineConfig,
     context::{RootContext, Suppressor},
     local::{Classified, classify},
     ops::{self, LocalOp},
@@ -31,7 +31,8 @@ use crate::{
     remote,
 };
 
-const ROOT: &str = r"C:\Sync";
+const ROOT: &str = if cfg!(windows) { r"C:\Sync" } else { "/sync" };
+const SEP: char = std::path::MAIN_SEPARATOR;
 
 // ------------------------------------------------------------------ fake tree
 
@@ -102,6 +103,7 @@ impl FakeTree {
             in_sync: true,
             pin: PinState::Unspecified,
             partial,
+            outdated: false,
             identity: id.as_bytes().to_vec(),
         };
         self.put(
@@ -167,6 +169,7 @@ impl LocalTree for FakeTree {
             in_sync: true,
             pin: PinState::Unspecified,
             partial: !spec.is_dir,
+            outdated: false,
             identity: spec.identity.clone(),
         };
         self.nodes.lock().unwrap().insert(
@@ -211,6 +214,7 @@ impl LocalTree for FakeTree {
                 in_sync: true,
                 pin,
                 partial,
+                outdated: false,
                 identity: identity.to_vec(),
             });
         })
@@ -256,7 +260,7 @@ impl LocalTree for FakeTree {
         }
         let moving: Vec<String> = m
             .keys()
-            .filter(|k| **k == fk || k.starts_with(&format!("{fk}\\")))
+            .filter(|k| **k == fk || k.starts_with(&format!("{fk}{SEP}")))
             .cloned()
             .collect();
         for k in moving {
@@ -282,13 +286,13 @@ impl LocalTree for FakeTree {
         self.remove_file(path)
     }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<String>> {
-        let prefix = format!("{}\\", key(path));
+        let prefix = format!("{}{SEP}", key(path));
         Ok(self
             .nodes
             .lock()
             .unwrap()
             .iter()
-            .filter(|(k, _)| k.starts_with(&prefix) && !k[prefix.len()..].contains('\\'))
+            .filter(|(k, _)| k.starts_with(&prefix) && !k[prefix.len()..].contains(SEP))
             .map(|(_, n)| n.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect())
     }
@@ -353,6 +357,7 @@ impl CloudProvider for FakeProvider {
             hash_algo: Some(HashAlgo::QuickXor),
             scoped_changes: true,
             allows_duplicate_names: false,
+            lists_subtree: true,
         }
     }
     async fn account(&self) -> ProviderResult<AccountInfo> {
@@ -366,6 +371,15 @@ impl CloudProvider for FakeProvider {
             .lock()
             .unwrap()
             .get(id)
+            .cloned()
+            .ok_or(ProviderError::NotFound)
+    }
+    async fn child(&self, parent: &RemoteItemId, name: &str) -> ProviderResult<RemoteItem> {
+        self.items
+            .lock()
+            .unwrap()
+            .values()
+            .find(|i| i.parent_id.as_ref() == Some(parent) && i.name.eq_ignore_ascii_case(name))
             .cloned()
             .ok_or(ProviderError::NotFound)
     }
@@ -546,6 +560,11 @@ fn harness() -> Harness {
         events: tx,
         pull_failures: Default::default(),
         dir_lock: Default::default(),
+        tree_lock: Default::default(),
+        unwatched: Default::default(),
+        stopping: Default::default(),
+        name_conflicts: Default::default(),
+        uploading: Default::default(),
         load: None,
     });
     Harness {
@@ -691,7 +710,8 @@ fn plan_skips_ignored_and_handles_scope_and_full_resync() {
     assert!(
         actions
             .iter()
-            .any(|a| matches!(a, RemoteAction::Create { path, .. } if path.as_str() == "a：b.txt"))
+            .any(|a| matches!(a, RemoteAction::Create { path, .. }
+                if path.as_str() == holo_core::naming::local_name("a:b.txt")))
     );
     assert!(!actions.iter().any(
         |a| matches!(a, RemoteAction::Create { path, .. } if path.as_str().contains("node_modules"))
@@ -712,6 +732,103 @@ fn plan_detects_content_change() {
         &actions[0],
         RemoteAction::Change { content: true, .. }
     ));
+}
+
+/// Local path of each created or changed item, by id.
+fn paths(actions: &[RemoteAction]) -> HashMap<String, String> {
+    let entry = |i: &RemoteItem, p: &RelPath| (i.id.as_str().to_owned(), p.to_string());
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            RemoteAction::Create { item, path } => Some(entry(item, path)),
+            RemoteAction::Change { item, to, .. } => Some(entry(item, to)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn plan_gives_siblings_with_one_name_different_paths() {
+    let changes = [
+        file("1", "R", "a.txt", b"1", "e"),
+        file("2", "R", "a.txt", b"2", "e"),
+        file("3", "R", "A.TXT", b"3", "e"),
+        folder("D", "R", "d"),
+        file("4", "D", "a.txt", b"4", "e"),
+    ];
+    let none = IgnoreRules::none();
+    let first = paths(&plan(&root_id(), &HashMap::new(), &changes, false, &none));
+    let distinct: std::collections::HashSet<_> = first.values().map(|p| p.to_lowercase()).collect();
+    assert_eq!(distinct.len(), 5, "{first:?}");
+    assert_eq!(first["1"], "a.txt");
+    assert_eq!(first["4"], "d/a.txt", "another folder, no clash");
+    // Whatever order they come in.
+    let mut reversed = changes.to_vec();
+    reversed.reverse();
+    assert_eq!(
+        paths(&plan(&root_id(), &HashMap::new(), &reversed, false, &none)),
+        first
+    );
+}
+
+#[test]
+fn plan_keeps_local_names_until_the_cloud_renames() {
+    let mut k = known(&[("1", "R", "a.txt", false), ("2", "R", "a~2.txt", false)]);
+    k.get_mut(&RemoteItemId::new("2")).unwrap().name = "a.txt".into();
+    let none = IgnoreRules::none();
+    // The one with the plain name goes away: no reason to rename the other.
+    let edited = file("2", "R", "a.txt", b"new", "e2");
+    let actions = plan(
+        &root_id(),
+        &k,
+        &[deleted("1"), edited.clone()],
+        false,
+        &none,
+    );
+    assert_eq!(paths(&actions)["2"], "a~2.txt");
+    let renamed = RemoteItem {
+        name: "b.txt".into(),
+        ..edited
+    };
+    let actions = plan(&root_id(), &k, &[renamed], false, &none);
+    assert_eq!(paths(&actions)["2"], "b.txt");
+}
+
+#[test]
+fn new_folders_are_the_topmost_unknown_ones() {
+    let k = known(&[("A", "R", "a", true)]);
+    let changes = [
+        folder("A", "R", "a2"),            // known
+        folder("B", "A", "b"),             // new
+        folder("C", "B", "c"),             // new, inside a new one
+        folder("N", "A", "node_modules"),  // ignored
+        folder("X", "ELSEWHERE", "x"),     // outside the root
+        file("F", "A", "f.txt", b"", "e"), // no folder
+    ];
+    let ignore = IgnoreRules::from_patterns(&["node_modules/"]);
+    let new = crate::plan::new_folders(&root_id(), &k, &changes, None, &ignore);
+    assert_eq!(new, [RemoteItemId::new("B")]);
+}
+
+#[test]
+fn an_outage_never_makes_an_op_fail_for_good() {
+    let h = harness();
+    let op = LocalOp::Upload { path: rp("f.txt") };
+    ops::enqueue(&h.ctx, &op).unwrap();
+    let try_with = |e: ProviderError| {
+        let rec = h.ctx.state.ops(None).unwrap().remove(0);
+        ops::finish(
+            &h.ctx,
+            &rec,
+            &op,
+            Err(anyhow::Error::new(e).context("upload")),
+        )
+    };
+    for _ in 0..50 {
+        assert_eq!(try_with(ProviderError::Network("offline".into())), None);
+    }
+    let broken = ProviderError::Other("broken".into());
+    assert_eq!(try_with(broken), Some(false));
 }
 
 // --------------------------------------------------------- remote → local

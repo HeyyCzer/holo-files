@@ -13,9 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use holo_cfapi::{
+use holo_cfapi::{SyncRootSpec, placeholder, root};
+use holo_local::{
     CallbackHandler, HydrateError, HydrationRequest, HydrationSink, LocalEvent, PinState,
-    PlaceholderSpec, SyncRootSpec, placeholder, root,
+    PlaceholderSpec,
 };
 
 /// Deterministic content: byte i = (i * 7 + 3) mod 251 (catches offset mistakes).

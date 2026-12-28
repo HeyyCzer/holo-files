@@ -14,8 +14,12 @@ bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 ignore.workspace = true
+md-5.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true

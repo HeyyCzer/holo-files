@@ -1,6 +1,10 @@
 //! Sync root registration and connection.
 
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cloud_filter::{
     ext::ProviderStatus,
@@ -10,7 +14,25 @@ use cloud_filter::{
     },
 };
 
-use crate::{CallbackHandler, SyncRootSpec, filter::Bridge, placeholder::win_err};
+use holo_local::{CallbackHandler, ProviderState};
+
+use crate::{filter::Bridge, placeholder::win_err};
+
+/// Registration parameters for a sync root.
+#[derive(Debug, Clone)]
+pub struct SyncRootSpec {
+    /// Stable provider name shown in the registry (no `!`).
+    pub provider_name: String,
+    /// Unique per root (becomes part of the sync root id; no `!`).
+    pub account_key: String,
+    pub display_name: String,
+    pub path: PathBuf,
+    /// `path,index` icon resource, e.g. `%SystemRoot%\system32\imageres.dll,-1043`.
+    pub icon: String,
+    pub version: String,
+    /// Optional `https://` URL Explorer links to as the recycle bin.
+    pub recycle_bin_url: Option<String>,
+}
 
 fn root_id(spec: &SyncRootSpec) -> io::Result<SyncRootId> {
     Ok(SyncRootIdBuilder::new(&spec.provider_name)
@@ -96,8 +118,8 @@ pub struct RootConnection {
     conn: Connection<Bridge>,
 }
 
-impl RootConnection {
-    pub fn set_status(&self, status: ProviderState) {
+impl holo_local::Connection for RootConnection {
+    fn set_status(&self, status: ProviderState) {
         let s = match status {
             ProviderState::Idle => ProviderStatus::Idle,
             ProviderState::Syncing => ProviderStatus::SyncIncremental,
@@ -109,15 +131,6 @@ impl RootConnection {
             tracing::debug!(error = %e, "set provider status failed");
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ProviderState {
-    Idle,
-    Syncing,
-    Populating,
-    Offline,
-    Error,
 }
 
 /// Connect callbacks for an already registered root.
