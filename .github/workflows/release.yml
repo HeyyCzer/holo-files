@@ -2,6 +2,9 @@ name: Release
 
 # Push a tag matching the workspace version (Cargo.toml) to publish a release:
 #   git tag v0.1.0 && git push origin v0.1.0
+# A beta version (`X.Y.Z-beta.N`, see `cargo xtask bump beta`) is published as a GitHub
+# pre-release: only copies on the beta update channel get it, since the stable one follows
+# GitHub's "latest" release, which never is a pre-release.
 # Run it manually (workflow_dispatch) to only build the artifacts, without a release.
 on:
   push:
@@ -61,6 +64,7 @@ jobs:
               throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $v"
           }
           "version=$v" >> $env:GITHUB_OUTPUT
+          "prerelease=$($v.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
       - name: Install Inno Setup
         shell: pwsh
@@ -103,16 +107,31 @@ jobs:
       - name: Release notes
         if: github.ref_type == 'tag'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $v = '${{ steps.version.outputs.version }}'
+          $beta = '${{ steps.version.outputs.prerelease }}' -eq 'true'
           # Previous tag reachable from this one; none on the first release -> whole history.
-          $prev = git describe --tags --abbrev=0 "$env:GITHUB_REF_NAME^" 2>$null
-          $range = if ($LASTEXITCODE -eq 0 -and $prev) { "$prev..$env:GITHUB_REF_NAME" } else { $env:GITHUB_REF_NAME }
+          # A stable release starts at the previous stable one, so its notes also tell what
+          # its betas brought.
+          $skip = @(if (-not $beta) { '--exclude=v*-*' })
+          $prev = git describe --tags --abbrev=0 @skip "$env:GITHUB_REF_NAME^" 2>$null
+          if ($LASTEXITCODE -ne 0) { $prev = $null }
+          $range = if ($prev) { "$prev..$env:GITHUB_REF_NAME" } else { $env:GITHUB_REF_NAME }
           $commits = git log $range --no-merges --pretty=format:'- %s (%h)' |
               Where-Object { $_ -notmatch '^- 🔖' }
           if (-not $commits) { $commits = '- No changes.' }
+          # GitHub's merged-PR list, new contributors and compare link, since the same tag.
+          $since = @(if ($prev) { '-f', "previous_tag_name=$prev" })
+          $generated = gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" `
+              -f "tag_name=$env:GITHUB_REF_NAME" @since --jq .body
+          if ($LASTEXITCODE -ne 0) { throw 'generating the release notes failed' }
+          $warning = if ($beta) {
+              "> [!WARNING]`n> **Beta.** Expect rough edges. Installed copies only get it on the **beta** update channel.`n`n"
+          }
           $body = @"
-          ## Changes
+          $warning## Changes
 
           $($commits -join "`n")
 
@@ -126,6 +145,8 @@ jobs:
           | ``holo-$v-macos-arm64.tar.gz`` | macOS on Apple silicon: the ``holo`` command (no tray or window). |
           | ``holo-$v-linux-x64.tar.gz`` | Linux x86-64: the ``holo`` command (no tray or window). |
           | ``SHA256SUMS.txt`` | Checksums. |
+
+          $($generated -join "`n")
           "@
           $body | Set-Content -Encoding utf8 release-notes.md
 
@@ -135,5 +156,4 @@ jobs:
         with:
           files: dist/*
           body_path: release-notes.md
-          # Appends GitHub's merged-PR list, new contributors and the compare link.
-          generate_release_notes: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
