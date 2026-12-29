@@ -163,25 +163,24 @@ pub fn usn(path: &Path) -> io::Result<i64> {
 }
 
 /// After a successful upload: attach the identity and mark in sync. Regular files are
-/// converted to placeholders. With `expected_usn`, fails (`ErrorKind::Other`) if the
-/// file changed since that USN, so a racing edit is never marked as synced.
+/// converted to placeholders. With `expected_usn`, fails if the file changed since that
+/// USN, so a racing edit is never marked as synced.
 pub fn mark_synced(path: &Path, identity: &[u8], expected_usn: Option<i64>) -> io::Result<()> {
     // Query through a plain handle: CfGetPlaceholderInfo rejects CfApi oplock handles.
     let is_placeholder = open_meta(path)?.info().map_err(win_err)?.is_some();
     let mut ph = open_write(path, true)?;
+    // Compared here, not by CfApi: its calls add a journal record of their own first, so
+    // they refuse even the current USN (os error 377). A write after this check breaks
+    // our exclusive oplock, and the calls below then fail.
+    if let Some(expected) = expected_usn
+        && usn(path)? != expected
+    {
+        return Err(io::Error::other("file changed during upload"));
+    }
     if is_placeholder {
-        let mut usn = expected_usn.unwrap_or(0);
-        ph.update(
-            UpdateOptions::default().blob(identity).mark_in_sync(),
-            Some(&mut usn),
-        )
-        .map_err(win_err)?;
+        ph.update(UpdateOptions::default().blob(identity).mark_in_sync(), None)
+            .map_err(win_err)?;
     } else {
-        if let Some(expected) = expected_usn
-            && usn(path)? != expected
-        {
-            return Err(io::Error::other("file changed during upload"));
-        }
         ph.convert_to_placeholder(
             ConvertOptions::default()
                 .mark_in_sync()

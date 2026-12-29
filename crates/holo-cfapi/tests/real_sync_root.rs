@@ -262,6 +262,30 @@ fn end_to_end_on_real_driver() {
     assert!(ph.in_sync);
     assert_eq!(ph.identity, b"ID-NEW");
 
+    // --- edited placeholder → mark_synced with its USN, unless edited again ----
+    let edit = |text: &str| {
+        powershell(&format!(
+            "Set-Content -LiteralPath '{}' -Value '{text}' -NoNewline",
+            new.display()
+        ));
+    };
+    let in_sync = || {
+        let st = placeholder::state(&new).unwrap().unwrap();
+        st.placeholder.unwrap().in_sync
+    };
+    edit("edited");
+    assert!(!in_sync());
+    let usn = placeholder::usn(&new).unwrap();
+    std::fs::read(&new).unwrap();
+    placeholder::mark_synced(&new, b"ID-NEW", Some(usn)).expect("unchanged since its USN");
+    assert!(in_sync());
+
+    edit("edited more");
+    let usn = placeholder::usn(&new).unwrap();
+    edit("edited while uploading");
+    assert!(placeholder::mark_synced(&new, b"ID-NEW", Some(usn)).is_err());
+    assert!(!in_sync(), "a racing edit is not marked as synced");
+
     // --- rename / delete from another process notify the engine ---------------
     powershell(&format!(
         "Rename-Item -LiteralPath '{}' -NewName 'renamed.txt'",
